@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::index::Side;
+use alacritty_terminal::term::TermMode;
 use gpui_kit::{ClipboardItem, Context, EventEmitter};
 use parking_lot::Mutex;
 use tokio::sync::{mpsc, oneshot};
@@ -80,6 +81,14 @@ pub struct TerminalSessionEntity {
 }
 
 const LOCAL_TAB_PATH_MAX_CHARS: usize = 12;
+
+fn encode_command_snippet(command: &str, auto_enter: bool, mode: TermMode) -> Vec<u8> {
+    let mut bytes = encode_paste(command, mode);
+    if auto_enter && !bytes.ends_with(b"\r") {
+        bytes.push(b'\r');
+    }
+    bytes
+}
 
 fn strip_non_root_separator(path: &str, windows_style: bool) -> String {
     let trimmed = path.trim();
@@ -475,14 +484,23 @@ impl TerminalSessionEntity {
                             SshSessionEvent::Connected {
                                 sftp,
                                 initial_dir,
-                                home_dir,
                             } => {
-                                tracing::info!(session_id = %this.id, initial_dir = %initial_dir, "SSH 终端会话已进入 Connected 状态");
+                                tracing::info!(session_id = %this.id, ?initial_dir, "SSH 终端会话已进入 Connected 状态");
                                 this.phase = SessionPhase::Connected;
-                                this.engine.set_remote_home_dir(home_dir);
                                 this.sftp = Some(sftp);
-                                this.remote_cwd = Some(initial_dir);
-                                this.remote_cwd_seq += 1;
+                                this.remote_cwd = initial_dir;
+                                if this.remote_cwd.is_some() {
+                                    this.remote_cwd_seq += 1;
+                                }
+                                cx.emit(SessionEntityEvent::PhaseChanged);
+                            }
+                            SshSessionEvent::RemoteHomeResolved { initial_dir, home_dir } => {
+                                this.engine.set_remote_home_dir(Some(home_dir));
+                                if this.remote_cwd.is_none() {
+                                    this.remote_cwd = Some(initial_dir);
+                                    this.remote_cwd_seq += 1;
+                                    cx.emit(SessionEntityEvent::RemoteCwdChanged);
+                                }
                                 cx.emit(SessionEntityEvent::PhaseChanged);
                             }
                             SshSessionEvent::Output(bytes) => {
@@ -596,16 +614,22 @@ impl TerminalSessionEntity {
         cx.notify();
     }
 
-    pub fn send_command_snippet(&mut self, command: &str, auto_enter: bool, cx: &mut Context<Self>) {
-        if !matches!(self.phase, SessionPhase::Connected) {
-            return;
+    pub fn send_command_snippet(
+        &mut self,
+        command: &str,
+        auto_enter: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if command.is_empty() || !matches!(self.phase, SessionPhase::Connected) {
+            return false;
         }
-        let mut payload = command.to_string();
-        if auto_enter && !payload.ends_with('\n') && !payload.ends_with('\r') {
-            payload.push('\r');
-        }
-        self.write_raw(payload.into_bytes());
+        self.write_raw(encode_command_snippet(
+            command,
+            auto_enter,
+            self.engine.mode(),
+        ));
         cx.notify();
+        true
     }
 
     pub fn clear_screen(&mut self, cx: &mut Context<Self>) {
@@ -791,6 +815,31 @@ impl WakeupReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snippets_encode_enter_after_the_paste_for_each_session_mode() {
+        let command = "  one\r\ntwo\n";
+        assert_eq!(
+            encode_command_snippet(command, false, TermMode::BRACKETED_PASTE),
+            b"\x1b[200~  one\r\ntwo\n\x1b[201~"
+        );
+        assert_eq!(
+            encode_command_snippet(command, true, TermMode::BRACKETED_PASTE),
+            b"\x1b[200~  one\r\ntwo\n\x1b[201~\r"
+        );
+        assert_eq!(
+            encode_command_snippet(command, true, TermMode::empty()),
+            b"  one\rtwo\r"
+        );
+        assert_eq!(
+            encode_command_snippet("  one\ntwo", false, TermMode::empty()),
+            b"  one\rtwo"
+        );
+        assert_eq!(
+            encode_command_snippet("two", true, TermMode::empty()),
+            b"two\r"
+        );
+    }
 
     #[tokio::test]
     async fn returning_to_a_session_keeps_manual_browsing_until_its_shell_moves() {

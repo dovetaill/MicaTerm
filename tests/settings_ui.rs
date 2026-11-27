@@ -749,3 +749,258 @@ fn rex_tabs_splits_floating_and_header_invariants() {
             cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
         });
 }
+
+#[test]
+fn vault_hub_batch_grid_command_palette_and_new_modals_work() {
+    use mica_term_gpui::domain::{KeychainEntry, KeychainKind};
+    use mica_term_gpui::sftp::{RemoteEntry, RemoteEntryKind};
+    use mica_term_gpui::ui::modals::open_sftp_permissions_modal;
+    use mica_term_gpui::ui::vault_view::VaultSection;
+    use mica_term_gpui::ui::workspace::{MAX_PANES_PER_TAB, WorkspaceCenterMode};
+
+    let path = std::env::temp_dir().join(format!("mica-vault-ui-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&path).unwrap();
+    let dir = TestDirectory(path);
+    let paths = AppPaths::from_root(&dir.0).unwrap();
+    let store = WorkspaceStore::open(&paths.db_path).unwrap();
+    let mut snapshot = store.load_snapshot().unwrap();
+    let cred_store = Arc::new(MemoryCredentialStore::default());
+
+    let folder = HostNode::new_folder("生产集群", None);
+    let folder_id = folder.id.clone();
+    snapshot.hosts.nodes.push(folder);
+
+    let mut host_ids = Vec::new();
+    for idx in 1..=7 {
+        let h = HostNode::new_host(
+            format!("节点-{idx}"),
+            Some(folder_id.clone()),
+            SshHostConfig {
+                host: "127.0.0.1".into(),
+                port: 1,
+                user: String::new(),
+                auth: SshAuthConfig::Password,
+                environment_tag: if idx % 2 == 0 {
+                    "PROD".into()
+                } else {
+                    "NONPROD".into()
+                },
+                ..Default::default()
+            },
+        );
+        let mut sec = mica_term_gpui::domain::SecretPayload::default();
+        sec.password = Some("secret".into());
+        cred_store
+            .put_payload(&mica_term_gpui::domain::host_secret_key(&h.id), &sec)
+            .unwrap();
+        host_ids.push(h.id.clone());
+        snapshot.hosts.nodes.push(h);
+    }
+
+    let mut sample_key = KeychainEntry::new("主密钥", KeychainKind::SshKey, "ubuntu", "");
+    sample_key.algorithm = Some("ssh-ed25519".into());
+    sample_key.public_key_openssh =
+        Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGbM7wD6 test@mica".into());
+    sample_key.fingerprint_sha256 = Some("SHA256:testfp".into());
+    let sample_key_id = sample_key.id.clone();
+    snapshot.keychain.push(sample_key);
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    gpui_kit::platform::headless()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            register_keybindings(cx);
+            register_bundled_fonts(cx);
+
+            let bounds = Bounds::centered(None, size(px(1320.), px(820.)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..TitleBar::window_options()
+            };
+            let (handle, workspace) = gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| {
+                    MicaWorkspace::new(
+                        paths.clone(),
+                        store,
+                        snapshot,
+                        cred_store,
+                        runtime.handle().clone(),
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap();
+
+            let redraw = |cx: &mut App| {
+                handle
+                    .update(cx, |_, window, cx| {
+                        window.refresh();
+                        window.draw(cx).clear(cx);
+                    })
+                    .unwrap();
+            };
+
+            redraw(cx);
+            // 1. Fresh install defaults: sidebar-free, neutral chrome, Vault Hub active
+            assert!(!workspace.read(cx).settings.show_left_sidebar);
+            assert!(!workspace.read(cx).settings.tint_ui_with_theme);
+            assert_eq!(
+                workspace.read(cx).center_mode,
+                WorkspaceCenterMode::Vault(VaultSection::Hosts)
+            );
+
+            // Switch Vault sections cleanly
+            handle
+                .update(cx, |_, _, cx| {
+                    workspace.update(cx, |ws, cx| ws.set_vault_section(VaultSection::Snippets, cx));
+                })
+                .unwrap();
+            redraw(cx);
+            handle
+                .update(cx, |_, _, cx| {
+                    workspace
+                        .update(cx, |ws, cx| ws.set_vault_section(VaultSection::Identities, cx));
+                })
+                .unwrap();
+            redraw(cx);
+
+            // 2. Batch 4 hosts -> 2x2 balanced split grid in 1 tab
+            let four_hosts = host_ids[..4].to_vec();
+            handle
+                .update(cx, |_, window, cx| {
+                    workspace
+                        .update(cx, |ws, cx| ws.connect_hosts_in_grid(&four_hosts, window, cx));
+                })
+                .unwrap();
+            redraw(cx);
+            redraw(cx);
+            assert_eq!(
+                workspace.read(cx).center_mode,
+                WorkspaceCenterMode::Terminals
+            );
+            assert_eq!(workspace.read(cx).tabs.len(), 1);
+            assert_eq!(workspace.read(cx).tabs[0].panes().len(), 4);
+            match &workspace.read(cx).tabs[0].root {
+                PaneLayoutNode::Split {
+                    axis: TabSplitAxis::Vertical,
+                    children,
+                    ..
+                } => {
+                    assert_eq!(children.len(), 2);
+                }
+                _ => panic!("4-host grid must form 2x2 vertical-of-horizontal split tree"),
+            }
+
+            // 3. Zero-reflow Command Palette & Vault Hub round-trip preserve terminal dimensions
+            let pane0 = workspace.read(cx).tabs[0].active_pane.clone();
+            let dims_before = pane0.read(cx).session.read(cx).dimensions();
+            let bounds_before = pane0.read(cx).last_grid_bounds().unwrap();
+
+            handle
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |ws, cx| ws.toggle_command_palette(window, cx));
+                })
+                .unwrap();
+            redraw(cx);
+            assert!(workspace.read(cx).command_palette_open);
+            assert_eq!(pane0.read(cx).session.read(cx).dimensions(), dims_before);
+            assert_eq!(pane0.read(cx).last_grid_bounds().unwrap(), bounds_before);
+
+            handle
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |ws, cx| ws.toggle_command_palette(window, cx));
+                })
+                .unwrap();
+            redraw(cx);
+            assert!(!workspace.read(cx).command_palette_open);
+
+            // Toggle to Vault Hub and back without losing open tabs
+            handle
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |ws, cx| ws.toggle_vault_hub(window, cx));
+                })
+                .unwrap();
+            redraw(cx);
+            assert!(matches!(
+                workspace.read(cx).center_mode,
+                WorkspaceCenterMode::Vault(_)
+            ));
+            assert_eq!(workspace.read(cx).tabs.len(), 1);
+
+            handle
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |ws, cx| ws.toggle_vault_hub(window, cx));
+                })
+                .unwrap();
+            redraw(cx);
+            assert_eq!(
+                workspace.read(cx).center_mode,
+                WorkspaceCenterMode::Terminals
+            );
+
+            // 4. Folder expansion of 7 hosts chunks into `6 + 1` two tabs
+            let first_tid = workspace.read(cx).tabs[0].id.clone();
+            handle
+                .update(cx, |_, window, cx| {
+                    workspace.update(cx, |ws, cx| ws.close_tab(&first_tid, window, cx));
+                    workspace.update(cx, |ws, cx| {
+                        ws.connect_hosts_in_grid(std::slice::from_ref(&folder_id), window, cx)
+                    });
+                })
+                .unwrap();
+            redraw(cx);
+            assert_eq!(workspace.read(cx).tabs.len(), 2);
+            assert_eq!(workspace.read(cx).tabs[0].panes().len(), MAX_PANES_PER_TAB);
+            assert_eq!(workspace.read(cx).tabs[1].panes().len(), 1);
+
+            // 5. Render new modals cleanly via workspace entrypoints & SFTP permissions modal
+            handle
+                .update(cx, |_, window, cx| {
+                    workspace
+                        .update(cx, |ws, cx| ws.open_generate_ssh_key_dialog(window, cx));
+                    draw_and_close(window, cx);
+
+                    workspace.update(cx, |ws, cx| {
+                        ws.open_deploy_public_key_dialog(
+                            Some(sample_key_id.clone()),
+                            vec![host_ids[0].clone()],
+                            window,
+                            cx,
+                        )
+                    });
+                    draw_and_close(window, cx);
+
+                    let sample_entry = RemoteEntry {
+                        name: "deploy.sh".into(),
+                        path: "/opt/deploy.sh".into(),
+                        kind: RemoteEntryKind::File,
+                        points_to_dir: false,
+                        size_bytes: Some(512),
+                        modified_unix: None,
+                        permissions: "-rwxr-xr-x".into(),
+                        raw_mode: Some(0o100755),
+                        uid: Some(0),
+                        gid: Some(0),
+                        owner: Some("root".into()),
+                        group: Some("root".into()),
+                    };
+                    open_sftp_permissions_modal(
+                        vec![sample_entry],
+                        "节点-1".into(),
+                        window,
+                        cx,
+                        |_, _, _, _, _, _| {},
+                    );
+                    draw_and_close(window, cx);
+                })
+                .unwrap();
+
+            cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+        });
+}

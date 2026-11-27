@@ -2,8 +2,10 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use parking_lot::Mutex;
 use russh::keys::{HashAlg, PublicKey};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,12 +24,14 @@ pub enum KnownHostStatus {
 #[derive(Debug, Clone)]
 pub struct KnownHostsStore {
     path: PathBuf,
+    write_lock: Arc<Mutex<()>>,
 }
 
 impl KnownHostsStore {
     pub fn new(path: impl AsRef<Path>) -> Self {
         Self {
             path: path.as_ref().to_path_buf(),
+            write_lock: Arc::default(),
         }
     }
 
@@ -38,7 +42,10 @@ impl KnownHostsStore {
             .to_openssh()
             .context("编码服务端 SSH 公钥失败")?;
 
-        let entries = self.read_all()?;
+        let entries = {
+            let _guard = self.write_lock.lock();
+            self.read_all()?
+        };
         let Some((_, saved_key)) = entries.into_iter().find(|(h, _)| h == &pattern) else {
             return Ok(KnownHostStatus::Unknown {
                 fingerprint: actual_fp,
@@ -60,6 +67,7 @@ impl KnownHostsStore {
         let parsed = PublicKey::from_openssh(openssh_key)
             .context("解析待信任的 SSH 公钥失败")?;
         let pattern = host_pattern(host, port);
+        let _guard = self.write_lock.lock();
         let mut entries = self.read_all()?;
         entries.retain(|(h, _)| h != &pattern);
         entries.push((pattern, parsed));
@@ -67,10 +75,11 @@ impl KnownHostsStore {
     }
 
     fn read_all(&self) -> Result<Vec<(String, PublicKey)>> {
-        if !self.path.exists() {
-            return Ok(Vec::new());
-        }
-        let raw = fs::read_to_string(&self.path)?;
+        let raw = match fs::read_to_string(&self.path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err).context("读取 SSH known_hosts 失败"),
+        };
         let mut out = Vec::new();
         for line in raw.lines() {
             let trimmed = line.trim();
@@ -94,12 +103,10 @@ impl KnownHostsStore {
         }
         let mut body = String::new();
         for (pattern, pk) in entries {
-            if let Ok(encoded) = pk.to_openssh() {
-                body.push_str(pattern);
-                body.push(' ');
-                body.push_str(&encoded);
-                body.push('\n');
-            }
+            body.push_str(pattern);
+            body.push(' ');
+            body.push_str(&pk.to_openssh()?);
+            body.push('\n');
         }
         fs::write(&self.path, body)?;
         Ok(())
@@ -113,6 +120,33 @@ fn host_pattern(host: &str, port: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_first_trust_preserves_every_port() {
+        let path = std::env::temp_dir().join(format!("mica-kh-{}", uuid::Uuid::new_v4()));
+        let store = KnownHostsStore::new(&path);
+        let key =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti";
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for port in 2200..2208 {
+                let (store, start) = (store.clone(), &start);
+                scope.spawn(move || {
+                    start.wait();
+                    store.trust_openssh_key("host", port, key).unwrap();
+                });
+            }
+        });
+        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 8);
+        let key = PublicKey::from_openssh(key).unwrap();
+        for port in 2200..2208 {
+            assert_eq!(
+                store.verify("host", port, &key).unwrap(),
+                KnownHostStatus::Trusted
+            );
+        }
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn known_hosts_tofu_and_mismatch_detection() {

@@ -8,12 +8,14 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
+    checkbox::Checkbox,
     dialog::{Dialog, DialogContent, DialogFooter},
     h_flex,
     input::{Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState},
     menu::{DropdownMenu as _, PopupMenuItem},
     notification::Notification,
     scroll::ScrollableElement as _,
+    searchable_list::{SearchableListItem, SearchableVec},
     select::{Select, SelectEvent, SelectState},
     switch::Switch,
     v_flex,
@@ -21,16 +23,21 @@ use gpui_kit::component::{
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, ElementId, Entity, FocusHandle,
     Focusable as _, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TextAlign, TextRun, Window, canvas, div, prelude::FluentBuilder as _, px,
+    ParentElement as _, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, TextAlign, TextRun, Window, canvas, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::domain::{
-    BUNDLED_SARASA_FONT_FAMILY, HostNode, HostNodeKind, KeychainEntry,
-    KeychainKind, RightClickAction, SecretPayload, ShortcutAction, ShortcutCategory, ShortcutChord,
+    BUNDLED_SARASA_FONT_FAMILY, HostNode, HostNodeKind, KeychainEntry, KeychainKind,
+    RightClickAction, SecretPayload, ShortcutAction, ShortcutCategory, ShortcutChord,
     ShortcutConfig, SnippetItem, SshAuthConfig, SshHostConfig, SshProxyConfig, format_chord,
 };
 use crate::logging::{open_directory_in_file_manager, read_recent_logs};
+use crate::sftp::{
+    RemoteEntry, UploadConflictPolicy, format_mode_octal, parse_octal_mode,
+    validate_single_remote_name,
+};
+use crate::ssh::{SshKeyAlgorithm, generate_ssh_keypair, inspect_private_key};
 use crate::storage::AppPaths;
 use crate::syntax::SyntaxRegistry;
 use crate::terminal::{TerminalPalette, colors::rgb_to_hsla};
@@ -531,6 +538,755 @@ pub fn open_remote_editor_dialog(
     });
 }
 
+#[derive(Clone)]
+struct ModalChoice {
+    value: SharedString,
+    label: SharedString,
+}
+
+impl SearchableListItem for ModalChoice {
+    type Value = SharedString;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &SharedString {
+        &self.value
+    }
+}
+
+fn error_banner_el(msg: impl Into<SharedString>, cx: &App) -> gpui_kit::Div {
+    div()
+        .px_3()
+        .py_1p5()
+        .rounded(cx.theme().radius)
+        .bg(cx.theme().danger.opacity(0.14))
+        .text_xs()
+        .text_color(cx.theme().danger)
+        .child(msg.into())
+}
+
+pub fn open_sftp_name_dialog(
+    title: &'static str,
+    label: &'static str,
+    initial_value: &str,
+    offer_open_editor: bool,
+    window: &mut Window,
+    cx: &mut App,
+    on_submit: impl Fn(String, bool, &mut Window, &mut App) + 'static,
+) {
+    let initial = initial_value.to_string();
+    let input = cx.new(|cx| {
+        let mut st = InputState::new(window, cx).placeholder("请输入合法文件名（不含 /）");
+        if !initial.is_empty() {
+            st.set_value(initial, window, cx);
+        }
+        st
+    });
+    let open_editor = Rc::new(Cell::new(offer_open_editor));
+    let error_msg = Rc::new(RefCell::new(Option::<String>::None));
+    let first_focus = Cell::new(true);
+    let submit_cb = Rc::new(on_submit);
+
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if first_focus.replace(false) {
+            input.focus_handle(cx).focus(window, cx);
+        }
+        let inp_ok = input.clone();
+        let cb = submit_cb.clone();
+        let open_toggle = open_editor.clone();
+        let open_val = open_editor.clone();
+        let err_state = error_msg.clone();
+        let cur_err = error_msg.borrow().clone();
+
+        modal_shell(dialog, cx)
+            .title(title)
+            .w(px(440.0))
+            .child(
+                dialog_body()
+                    .children(cur_err.map(|e| error_banner_el(e, cx)))
+                    .child(field_block(label, Input::new(&input), cx))
+                    .children(offer_open_editor.then(|| {
+                        Checkbox::new("sftp-new-file-open-editor")
+                            .checked(open_editor.get())
+                            .label("创建后立即在在线文本编辑器中打开")
+                            .on_change(move |val, window, _| {
+                                open_toggle.set(*val);
+                                window.refresh();
+                            })
+                    })),
+            )
+            .footer(
+                modal_footer(cx)
+                    .child(
+                        footer_button("sftp-name-cancel")
+                            .label("取消")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        footer_button("sftp-name-ok")
+                            .primary()
+                            .label("确定")
+                            .on_click(move |_, window, cx| {
+                                let raw = inp_ok.read(cx).value().to_string();
+                                match validate_single_remote_name(&raw) {
+                                    Ok(_) => {
+                                        window.close_dialog(cx);
+                                        cb(raw, open_val.get(), window, cx);
+                                    }
+                                    Err(err) => {
+                                        *err_state.borrow_mut() = Some(format!("{err:#}"));
+                                        window.refresh();
+                                    }
+                                }
+                            }),
+                    ),
+            )
+    });
+}
+
+pub fn open_upload_conflict_dialog(
+    remote_path: String,
+    remaining_count: usize,
+    window: &mut Window,
+    cx: &mut App,
+    tx: tokio::sync::oneshot::Sender<Option<(UploadConflictPolicy, bool)>>,
+) {
+    let sender = Rc::new(RefCell::new(Some(tx)));
+    let apply_all = Rc::new(Cell::new(remaining_count > 0));
+
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let tx_cancel = sender.clone();
+        let tx_skip = sender.clone();
+        let tx_rename = sender.clone();
+        let tx_overwrite = sender.clone();
+        let all_toggle = apply_all.clone();
+        let all_skip = apply_all.clone();
+        let all_rename = apply_all.clone();
+        let all_overwrite = apply_all.clone();
+
+        modal_shell(dialog, cx)
+            .title("远程目标文件已存在")
+            .w(px(500.0))
+            .child(
+                dialog_body()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("检测到远程目录中已存在同名文件，请选择处理方式（安全覆盖会先写入临时文件再替换，断网不会清空原文件）："),
+                    )
+                    .child(
+                        div()
+                            .p_2p5()
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().secondary)
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .text_color(cx.theme().foreground)
+                            .child(remote_path.clone()),
+                    )
+                    .children((remaining_count > 0).then(|| {
+                        Checkbox::new("upload-conflict-apply-all")
+                            .checked(apply_all.get())
+                            .label(format!("对本批剩余 {remaining_count} 个待上传文件应用相同选择"))
+                            .on_change(move |val, window, _| {
+                                all_toggle.set(*val);
+                                window.refresh();
+                            })
+                    })),
+            )
+            .footer(
+                modal_footer(cx)
+                    .child(
+                        footer_button("conflict-cancel")
+                            .label("取消整批")
+                            .on_click(move |_, window, cx| {
+                                if let Some(ch) = tx_cancel.borrow_mut().take() {
+                                    let _ = ch.send(None);
+                                }
+                                window.close_dialog(cx);
+                            }),
+                    )
+                    .child(
+                        footer_button("conflict-skip")
+                            .secondary()
+                            .label("跳过")
+                            .on_click(move |_, window, cx| {
+                                if let Some(ch) = tx_skip.borrow_mut().take() {
+                                    let _ = ch.send(Some((
+                                        UploadConflictPolicy::SkipExisting,
+                                        all_skip.get(),
+                                    )));
+                                }
+                                window.close_dialog(cx);
+                            }),
+                    )
+                    .child(
+                        footer_button("conflict-rename")
+                            .secondary()
+                            .label("自动重命名")
+                            .on_click(move |_, window, cx| {
+                                if let Some(ch) = tx_rename.borrow_mut().take() {
+                                    let _ = ch.send(Some((
+                                        UploadConflictPolicy::AutoRename,
+                                        all_rename.get(),
+                                    )));
+                                }
+                                window.close_dialog(cx);
+                            }),
+                    )
+                    .child(
+                        footer_button("conflict-overwrite")
+                            .primary()
+                            .label("安全覆盖")
+                            .on_click(move |_, window, cx| {
+                                if let Some(ch) = tx_overwrite.borrow_mut().take() {
+                                    let _ = ch.send(Some((
+                                        UploadConflictPolicy::OverwriteSafe,
+                                        all_overwrite.get(),
+                                    )));
+                                }
+                                window.close_dialog(cx);
+                            }),
+                    ),
+            )
+    });
+}
+
+fn symbolic_rwx_preview(mode: u32) -> String {
+    let mut out = String::with_capacity(9);
+    let triples = [
+        ((mode & 0o400) != 0, (mode & 0o200) != 0, (mode & 0o100) != 0, (mode & 0o4000) != 0, 's', 'S'),
+        ((mode & 0o040) != 0, (mode & 0o020) != 0, (mode & 0o010) != 0, (mode & 0o2000) != 0, 's', 'S'),
+        ((mode & 0o004) != 0, (mode & 0o002) != 0, (mode & 0o001) != 0, (mode & 0o1000) != 0, 't', 'T'),
+    ];
+    for (r, w, x, special, sp_exec, sp_noexec) in triples {
+        out.push(if r { 'r' } else { '-' });
+        out.push(if w { 'w' } else { '-' });
+        out.push(match (special, x) {
+            (true, true) => sp_exec,
+            (true, false) => sp_noexec,
+            (false, true) => 'x',
+            (false, false) => '-',
+        });
+    }
+    out
+}
+
+pub fn open_sftp_permissions_modal(
+    entries: Vec<RemoteEntry>,
+    session_label: String,
+    window: &mut Window,
+    cx: &mut App,
+    on_apply: impl Fn(Option<u32>, Option<String>, Option<String>, bool, &mut Window, &mut App) + 'static,
+) {
+    if entries.is_empty() {
+        return;
+    }
+    let is_multi = entries.len() > 1;
+    let has_dir = entries.iter().any(|e| e.kind.is_dir());
+    let first_mode = entries[0]
+        .raw_mode
+        .map(|m| m & 0o7777)
+        .unwrap_or(if entries[0].is_navigable_dir() {
+            0o0755
+        } else {
+            0o0644
+        });
+    let uniform_mode = entries
+        .iter()
+        .all(|e| e.raw_mode.map(|m| m & 0o7777) == entries[0].raw_mode.map(|m| m & 0o7777));
+
+    let mode_bits = Rc::new(Cell::new(first_mode));
+    let apply_mode = Rc::new(Cell::new(!is_multi || uniform_mode));
+    let recursive = Rc::new(Cell::new(false));
+    let syncing_octal = Rc::new(Cell::new(false));
+    let error_msg = Rc::new(RefCell::new(Option::<String>::None));
+
+    let octal_in = cx.new(|cx| {
+        let mut s = InputState::new(window, cx).placeholder("0755");
+        s.set_value(format_mode_octal(first_mode), window, cx);
+        s
+    });
+    {
+        let bits_ref = mode_bits.clone();
+        let apply_ref = apply_mode.clone();
+        let sync_guard = syncing_octal.clone();
+        let err_ref = error_msg.clone();
+        window
+            .subscribe(&octal_in, cx, move |state, ev, window, cx| {
+                if matches!(ev, InputEvent::Change) && !sync_guard.get() {
+                    let raw = state.read(cx).value().to_string();
+                    if let Ok(parsed) = parse_octal_mode(&raw) {
+                        bits_ref.set(parsed & 0o7777);
+                        apply_ref.set(true);
+                        *err_ref.borrow_mut() = None;
+                        window.refresh();
+                    }
+                }
+            })
+            .detach();
+    }
+
+    let owner_placeholder = if !is_multi {
+        match (&entries[0].owner, entries[0].uid) {
+            (Some(name), Some(uid)) => format!("当前: {name} ({uid})，留空不变"),
+            (Some(name), None) => format!("当前: {name}，留空不变"),
+            (None, Some(uid)) => format!("当前 UID: {uid}，留空不变"),
+            (None, None) => "用户名或数字 UID（留空保持不变）".to_string(),
+        }
+    } else {
+        "新属主用户名或 UID（留空保持原属主不变）".to_string()
+    };
+    let group_placeholder = if !is_multi {
+        match (&entries[0].group, entries[0].gid) {
+            (Some(name), Some(gid)) => format!("当前: {name} ({gid})，留空不变"),
+            (Some(name), None) => format!("当前: {name}，留空不变"),
+            (None, Some(gid)) => format!("当前 GID: {gid}，留空不变"),
+            (None, None) => "用户组名或数字 GID（留空保持不变）".to_string(),
+        }
+    } else {
+        "新属组名或 GID（留空保持原属组不变）".to_string()
+    };
+
+    let owner_in = cx.new(|cx| InputState::new(window, cx).placeholder(owner_placeholder));
+    let group_in = cx.new(|cx| InputState::new(window, cx).placeholder(group_placeholder));
+
+    let header_summary = if is_multi {
+        format!("{} · 已选中 {} 个条目", session_label, entries.len())
+    } else {
+        format!("{} · {}", session_label, entries[0].path)
+    };
+    let modal_title = if is_multi {
+        format!("批量修改权限与归属 ({} 项)", entries.len())
+    } else {
+        format!("权限与归属 · {}", entries[0].name)
+    };
+    let apply_cb = Rc::new(on_apply);
+
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let cur_bits = mode_bits.get();
+        let mode_enabled = apply_mode.get();
+        let cur_rec = recursive.get();
+        let cur_err = error_msg.borrow().clone();
+
+        let make_bit_checkbox =
+            |id: &'static str, label: &'static str, mask: u32| -> Checkbox {
+                let checked = (cur_bits & mask) != 0;
+                let bits_cell = mode_bits.clone();
+                let apply_cell = apply_mode.clone();
+                let oct_ent = octal_in.clone();
+                let sync_cell = syncing_octal.clone();
+                Checkbox::new(id)
+                    .checked(checked)
+                    .disabled(!mode_enabled)
+                    .label(label)
+                    .on_change(move |val, window, cx| {
+                        let next = if *val {
+                            bits_cell.get() | mask
+                        } else {
+                            bits_cell.get() & !mask
+                        };
+                        bits_cell.set(next);
+                        apply_cell.set(true);
+                        sync_cell.set(true);
+                        oct_ent.update(cx, |st, cx| {
+                            st.set_value(format_mode_octal(next), window, cx);
+                        });
+                        sync_cell.set(false);
+                        window.refresh();
+                    })
+            };
+
+        let matrix = macos_inset_group(cx)
+            .bg(cx.theme().secondary.opacity(0.45))
+            .p_3()
+            .gap_2p5()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(116.0))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(cx.theme().foreground)
+                            .child("所有者 (User)"),
+                    )
+                    .child(make_bit_checkbox("perm-u-r", "读取 r", 0o400))
+                    .child(make_bit_checkbox("perm-u-w", "写入 w", 0o200))
+                    .child(make_bit_checkbox("perm-u-x", "执行 x", 0o100)),
+            )
+            .child(
+                h_flex()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(116.0))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(cx.theme().foreground)
+                            .child("所属组 (Group)"),
+                    )
+                    .child(make_bit_checkbox("perm-g-r", "读取 r", 0o040))
+                    .child(make_bit_checkbox("perm-g-w", "写入 w", 0o020))
+                    .child(make_bit_checkbox("perm-g-x", "执行 x", 0o010)),
+            )
+            .child(
+                h_flex()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(116.0))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(cx.theme().foreground)
+                            .child("其他人 (Other)"),
+                    )
+                    .child(make_bit_checkbox("perm-o-r", "读取 r", 0o004))
+                    .child(make_bit_checkbox("perm-o-w", "写入 w", 0o002))
+                    .child(make_bit_checkbox("perm-o-x", "执行 x", 0o001)),
+            )
+            .child(
+                h_flex()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(116.0))
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("特殊位"),
+                    )
+                    .child(make_bit_checkbox("perm-suid", "SetUID", 0o4000))
+                    .child(make_bit_checkbox("perm-sgid", "SetGID", 0o2000))
+                    .child(make_bit_checkbox("perm-sticky", "Sticky", 0o1000)),
+            );
+
+        let apply_toggle = apply_mode.clone();
+        let rec_toggle = recursive.clone();
+        let oct_save = octal_in.clone();
+        let own_save = owner_in.clone();
+        let grp_save = group_in.clone();
+        let apply_save = apply_mode.clone();
+        let rec_save = recursive.clone();
+        let err_save = error_msg.clone();
+        let cb = apply_cb.clone();
+
+        modal_shell(dialog, cx)
+            .title(modal_title.clone())
+            .w(px(520.0))
+            .child(
+                dialog_body()
+                    .children(cur_err.map(|e| error_banner_el(e, cx)))
+                    .child(
+                        div()
+                            .truncate()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(header_summary.clone()),
+                    )
+                    .children(is_multi.then(|| {
+                        Switch::new("sftp-perm-enable-chmod")
+                            .checked(mode_enabled)
+                            .label("修改权限位 (chmod)")
+                            .on_change(move |val, window, _| {
+                                apply_toggle.set(*val);
+                                window.refresh();
+                            })
+                    }))
+                    .child(matrix)
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(150.0))
+                                    .child(field_block(
+                                        "八进制权限 (Octal)",
+                                        Input::new(&octal_in).disabled(!mode_enabled),
+                                        cx,
+                                    )),
+                            )
+                            .child(
+                                v_flex()
+                                    .pt_4()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if mode_enabled {
+                                                cx.theme().foreground
+                                            } else {
+                                                cx.theme().muted_foreground
+                                            })
+                                            .child(symbolic_rwx_preview(cur_bits)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("支持输入 0644 / 0755 / 4755 实时同步"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_3p5()
+                            .child(div().flex_1().child(field_block(
+                                "属主 (Owner 用户名或 UID)",
+                                Input::new(&owner_in),
+                                cx,
+                            )))
+                            .child(div().flex_1().child(field_block(
+                                "属组 (Group 组名或 GID)",
+                                Input::new(&group_in),
+                                cx,
+                            ))),
+                    )
+                    .children(has_dir.then(|| {
+                        Switch::new("sftp-perm-recursive")
+                            .checked(cur_rec)
+                            .label("递归应用到文件夹内的全部子目录与文件 (-R)")
+                            .on_change(move |val, window, _| {
+                                rec_toggle.set(*val);
+                                window.refresh();
+                            })
+                    })),
+            )
+            .footer(
+                modal_footer(cx)
+                    .child(
+                        footer_button("sftp-perm-cancel")
+                            .label("取消")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        footer_button("sftp-perm-apply")
+                            .primary()
+                            .label("应用更改")
+                            .on_click(move |_, window, cx| {
+                                let mode_opt = if apply_save.get() {
+                                    let raw_oct = oct_save.read(cx).value().to_string();
+                                    match parse_octal_mode(&raw_oct) {
+                                        Ok(m) => Some(m & 0o7777),
+                                        Err(err) => {
+                                            *err_save.borrow_mut() = Some(format!("{err:#}"));
+                                            window.refresh();
+                                            return;
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
+                                let owner = Some(own_save.read(cx).value().trim().to_string())
+                                    .filter(|s| !s.is_empty());
+                                let group = Some(grp_save.read(cx).value().trim().to_string())
+                                    .filter(|s| !s.is_empty());
+                                if owner.as_ref().is_some_and(|s| s.contains(':'))
+                                    || group.as_ref().is_some_and(|s| s.contains(':'))
+                                {
+                                    *err_save.borrow_mut() =
+                                        Some("属主和属组请分别填写，不要包含冒号 ':'".into());
+                                    window.refresh();
+                                    return;
+                                }
+                                if mode_opt.is_none() && owner.is_none() && group.is_none() {
+                                    *err_save.borrow_mut() =
+                                        Some("请开启权限位修改或填写要变更的属主 / 属组".into());
+                                    window.refresh();
+                                    return;
+                                }
+                                window.close_dialog(cx);
+                                cb(mode_opt, owner, group, rec_save.get(), window, cx);
+                            }),
+                    ),
+            )
+    });
+}
+
+#[derive(Clone)]
+pub struct ConnectedSessionChoice {
+    pub session_id: String,
+    pub conn_epoch: u64,
+    pub title: String,
+    pub subtitle: String,
+    pub is_ssh: bool,
+}
+
+pub fn open_session_picker_modal(
+    title: impl Into<SharedString>,
+    confirm_label: impl Into<SharedString>,
+    choices: Vec<ConnectedSessionChoice>,
+    preselected: Vec<(String, u64)>,
+    window: &mut Window,
+    cx: &mut App,
+    on_confirm: impl Fn(Vec<(String, u64)>, &mut Window, &mut App) + 'static,
+) {
+    let title = title.into();
+    let confirm_label = confirm_label.into();
+    let initial_set: Vec<(String, u64)> = if preselected.is_empty() {
+        choices
+            .iter()
+            .filter(|c| c.is_ssh)
+            .map(|c| (c.session_id.clone(), c.conn_epoch))
+            .collect()
+    } else {
+        preselected
+    };
+    let selected = Rc::new(RefCell::new(initial_set));
+    let confirm_cb = Rc::new(on_confirm);
+
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let cur_sel = selected.borrow().clone();
+        let all_ssh: Vec<(String, u64)> = choices
+            .iter()
+            .filter(|c| c.is_ssh)
+            .map(|c| (c.session_id.clone(), c.conn_epoch))
+            .collect();
+        let sel_for_all = selected.clone();
+        let sel_for_clear = selected.clone();
+        let sel_for_ok = selected.clone();
+        let cb = confirm_cb.clone();
+
+        let rows: Vec<AnyElement> = choices
+            .iter()
+            .enumerate()
+            .map(|(ix, item)| {
+                let key = (item.session_id.clone(), item.conn_epoch);
+                let checked = cur_sel.contains(&key);
+                let sel_cell = selected.clone();
+                let key_toggle = key.clone();
+                h_flex()
+                    .px_3()
+                    .py_2()
+                    .gap_2p5()
+                    .items_center()
+                    .justify_between()
+                    .when(ix > 0, |el| el.border_t_1().border_color(cx.theme().border))
+                    .child(
+                        Checkbox::new(("pick-sess", ix))
+                            .checked(checked)
+                            .label(item.title.clone())
+                            .on_change(move |val, window, _| {
+                                let mut guard = sel_cell.borrow_mut();
+                                if *val {
+                                    if !guard.contains(&key_toggle) {
+                                        guard.push(key_toggle.clone());
+                                    }
+                                } else {
+                                    guard.retain(|k| k != &key_toggle);
+                                }
+                                window.refresh();
+                            }),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(200.0))
+                            .truncate()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(if item.is_ssh {
+                                item.subtitle.clone()
+                            } else {
+                                "本地终端".to_string()
+                            }),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        modal_shell(dialog, cx)
+            .title(title.clone())
+            .w(px(500.0))
+            .child(
+                dialog_body()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("已选择 {} 个会话", cur_sel.len())),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        small_button("sess-pick-all-ssh")
+                                            .secondary()
+                                            .label("全选 SSH")
+                                            .on_click(move |_, window, _| {
+                                                *sel_for_all.borrow_mut() = all_ssh.clone();
+                                                window.refresh();
+                                            }),
+                                    )
+                                    .child(
+                                        small_button("sess-pick-none")
+                                            .secondary()
+                                            .label("清空")
+                                            .on_click(move |_, window, _| {
+                                                sel_for_clear.borrow_mut().clear();
+                                                window.refresh();
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .max_h(px(300.0))
+                            .overflow_y_scrollbar()
+                            .child(macos_inset_group(cx).children(rows)),
+                    ),
+            )
+            .footer(
+                modal_footer(cx)
+                    .child(
+                        footer_button("sess-pick-cancel")
+                            .label("取消")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        footer_button("sess-pick-ok")
+                            .primary()
+                            .disabled(cur_sel.is_empty())
+                            .label(confirm_label.clone())
+                            .on_click(move |_, window, cx| {
+                                let picked = sel_for_ok.borrow().clone();
+                                if picked.is_empty() {
+                                    return;
+                                }
+                                window.close_dialog(cx);
+                                cb(picked, window, cx);
+                            }),
+                    ),
+            )
+    });
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DraftAuthTab {
     Password,
@@ -555,6 +1311,8 @@ pub struct SshHostModalInit {
     pub jump_candidates: Vec<(String, String)>,
     pub keychains: Vec<KeychainEntry>,
 }
+
+const ROOT_FOLDER_SENTINEL: &str = "__root__";
 
 pub fn open_ssh_host_modal(
     workspace: Entity<MicaWorkspace>,
@@ -587,7 +1345,10 @@ pub fn open_ssh_host_modal(
     let cfg = editing_node
         .as_ref()
         .and_then(|n| n.as_host().cloned())
-        .unwrap_or_default();
+        .unwrap_or_else(|| SshHostConfig {
+            user: String::new(),
+            ..SshHostConfig::default()
+        });
 
     let (init_auth_tab, init_key_path, init_kc_id) = match &cfg.auth {
         SshAuthConfig::Password => (DraftAuthTab::Password, String::new(), String::new()),
@@ -656,12 +1417,12 @@ pub fn open_ssh_host_modal(
         s
     });
     let user_in = cx.new(|cx| {
-        let mut s = InputState::new(window, cx).placeholder("root");
+        let mut s = InputState::new(window, cx).placeholder("默认 root（选凭据时留空自动继承）");
         s.set_value(cfg.user.clone(), window, cx);
         s
     });
     let env_in = cx.new(|cx| {
-        let mut s = InputState::new(window, cx).placeholder("选填，如 PROD / DEV");
+        let mut s = InputState::new(window, cx).placeholder("选填，如 PROD / STG / DEV");
         s.set_value(cfg.environment_tag.clone(), window, cx);
         s
     });
@@ -671,7 +1432,7 @@ pub fn open_ssh_host_modal(
         s
     });
     let remark_in = cx.new(|cx| {
-        let mut s = InputState::new(window, cx).placeholder("选填备注，支持左侧栏搜索");
+        let mut s = InputState::new(window, cx).placeholder("选填备注，支持资产库与命令面板搜索");
         s.set_value(cfg.remark.clone(), window, cx);
         s
     });
@@ -732,20 +1493,134 @@ pub fn open_ssh_host_modal(
 
     let auth_tab = Rc::new(Cell::new(init_auth_tab));
     let proxy_tab = Rc::new(Cell::new(init_proxy_tab));
-    let selected_parent = Rc::new(RefCell::new(init_parent));
-    let selected_kc = Rc::new(RefCell::new(if init_kc_id.is_empty() {
+    let selected_parent = Rc::new(RefCell::new(init_parent.clone()));
+    let initial_kc_val = if init_kc_id.is_empty() {
         keychains.first().map(|k| k.id.clone()).unwrap_or_default()
     } else {
         init_kc_id
-    }));
-    let selected_jump = Rc::new(RefCell::new(if init_jump_id.is_empty() {
+    };
+    let selected_kc = Rc::new(RefCell::new(initial_kc_val.clone()));
+    let initial_jump_val = if init_jump_id.is_empty() {
         jump_candidates
             .first()
             .map(|(id, _)| id.clone())
             .unwrap_or_default()
     } else {
         init_jump_id
-    }));
+    };
+    let selected_jump = Rc::new(RefCell::new(initial_jump_val.clone()));
+
+    let mut folder_opts = vec![ModalChoice {
+        value: ROOT_FOLDER_SENTINEL.into(),
+        label: "根目录（未分组）".into(),
+    }];
+    for (fid, flabel) in &folders {
+        folder_opts.push(ModalChoice {
+            value: SharedString::from(fid.clone()),
+            label: SharedString::from(flabel.clone()),
+        });
+    }
+    let folder_select = cx.new(|cx| {
+        let mut st = SelectState::new(SearchableVec::new(folder_opts), None, window, cx)
+            .searchable(folders.len() > 5);
+        let init_val: SharedString = init_parent
+            .clone()
+            .unwrap_or_else(|| ROOT_FOLDER_SENTINEL.to_string())
+            .into();
+        st.set_selected_value(&init_val, window, cx);
+        st
+    });
+    {
+        let sp = selected_parent.clone();
+        window
+            .subscribe(&folder_select, cx, move |_, ev, window, _| {
+                if let SelectEvent::Confirm(Some(val)) = ev {
+                    if val.as_str() == ROOT_FOLDER_SENTINEL {
+                        *sp.borrow_mut() = None;
+                    } else {
+                        *sp.borrow_mut() = Some(val.to_string());
+                    }
+                    window.refresh();
+                }
+            })
+            .detach();
+    }
+
+    let kc_opts: Vec<ModalChoice> = keychains
+        .iter()
+        .map(|kc| {
+            let detail = match kc.kind {
+                KeychainKind::PasswordIdentity => {
+                    if kc.username.is_empty() {
+                        kc.kind.label().to_string()
+                    } else {
+                        format!("{} · {}", kc.kind.label(), kc.username)
+                    }
+                }
+                KeychainKind::SshKey => {
+                    let alg = kc.algorithm.as_deref().unwrap_or("SSH 密钥");
+                    if kc.username.is_empty() {
+                        alg.to_string()
+                    } else {
+                        format!("{alg} · {}", kc.username)
+                    }
+                }
+            };
+            ModalChoice {
+                value: SharedString::from(kc.id.clone()),
+                label: SharedString::from(format!("{} ({detail})", kc.name)),
+            }
+        })
+        .collect();
+    let kc_select = cx.new(|cx| {
+        let mut st = SelectState::new(SearchableVec::new(kc_opts), None, window, cx)
+            .searchable(keychains.len() > 5);
+        if !initial_kc_val.is_empty() {
+            let v = SharedString::from(initial_kc_val.clone());
+            st.set_selected_value(&v, window, cx);
+        }
+        st
+    });
+    {
+        let skc = selected_kc.clone();
+        window
+            .subscribe(&kc_select, cx, move |_, ev, window, _| {
+                if let SelectEvent::Confirm(Some(val)) = ev {
+                    *skc.borrow_mut() = val.to_string();
+                    window.refresh();
+                }
+            })
+            .detach();
+    }
+
+    let jump_opts: Vec<ModalChoice> = jump_candidates
+        .iter()
+        .map(|(jid, jname)| ModalChoice {
+            value: SharedString::from(jid.clone()),
+            label: SharedString::from(jname.clone()),
+        })
+        .collect();
+    let jump_select = cx.new(|cx| {
+        let mut st = SelectState::new(SearchableVec::new(jump_opts), None, window, cx)
+            .searchable(jump_candidates.len() > 5);
+        if !initial_jump_val.is_empty() {
+            let v = SharedString::from(initial_jump_val.clone());
+            st.set_selected_value(&v, window, cx);
+        }
+        st
+    });
+    {
+        let sj = selected_jump.clone();
+        window
+            .subscribe(&jump_select, cx, move |_, ev, window, _| {
+                if let SelectEvent::Confirm(Some(val)) = ev {
+                    *sj.borrow_mut() = val.to_string();
+                    window.refresh();
+                }
+            })
+            .detach();
+    }
+
     let error_msg = Rc::new(RefCell::new(Option::<String>::None));
     let first_focus = Cell::new(true);
 
@@ -756,49 +1631,73 @@ pub fn open_ssh_host_modal(
 
         let cur_auth = auth_tab.get();
         let cur_proxy = proxy_tab.get();
-        let cur_parent = selected_parent.borrow().clone();
         let cur_kc = selected_kc.borrow().clone();
-        let cur_jump = selected_jump.borrow().clone();
         let cur_err = error_msg.borrow().clone();
 
-        let folder_selector = if folders.is_empty() {
-            None
+        let inherited_kc_user: Option<String> = (cur_auth == DraftAuthTab::Keychain)
+            .then(|| {
+                keychains
+                    .iter()
+                    .find(|k| k.id == cur_kc)
+                    .map(|k| k.username.trim().to_string())
+                    .filter(|u| !u.is_empty())
+            })
+            .flatten();
+
+        let user_label: &'static str = if inherited_kc_user.is_some() {
+            "用户名（留空继承凭据）"
         } else {
-            let sp_none = selected_parent.clone();
-            Some(
-                h_flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .child(
-                        choice_button("folder-opt-root", cur_parent.is_none(), cx)
-                            .label("根目录")
-                            .on_click(move |_, window, _| {
-                                *sp_none.borrow_mut() = None;
-                                window.refresh();
-                            }),
-                    )
-                    .children(folders.iter().map(|(fid, flabel)| {
-                        let fid = fid.clone();
-                        let flabel = flabel.clone();
-                        let sp = selected_parent.clone();
-                        let active = cur_parent.as_deref() == Some(fid.as_str());
-                        choice_button(SharedString::from(format!("folder-opt-{fid}")), active, cx)
-                            .label(flabel)
-                            .on_click(move |_, window, _| {
-                                *sp.borrow_mut() = Some(fid.clone());
-                                window.refresh();
-                            })
-                    })),
-            )
+            "用户名"
         };
 
+        let kp_browse = key_path_in.clone();
+        let ws_new_kc = workspace.clone();
+        let ws_gen_key = workspace.clone();
+
         let auth_section = match cur_auth {
-            DraftAuthTab::Password => field_block("登录密码", Input::new(&pass_in).mask_toggle(), cx),
+            DraftAuthTab::Password => {
+                field_block("登录密码", Input::new(&pass_in).mask_toggle(), cx)
+            }
             DraftAuthTab::KeyPath => v_flex()
                 .gap_3p5()
                 .child(field_block(
                     "本机私钥文件路径",
-                    Input::new(&key_path_in),
+                    h_flex()
+                        .gap_2()
+                        .child(div().flex_1().child(Input::new(&key_path_in)))
+                        .child(
+                            small_button("ssh-host-browse-key")
+                                .secondary()
+                                .label("浏览…")
+                                .on_click(move |_, window, cx| {
+                                    let rx = cx.prompt_for_paths(PathPromptOptions {
+                                        files: true,
+                                        directories: false,
+                                        multiple: false,
+                                        prompt: Some("选择 SSH 私钥文件".into()),
+                                    });
+                                    let kp = kp_browse.clone();
+                                    let win_h = window.window_handle();
+                                    window
+                                        .spawn(cx, async move |cx| {
+                                            if let Ok(Ok(Some(mut paths))) = rx.await
+                                                && let Some(chosen) = paths.pop()
+                                            {
+                                                let _ = cx.update_window(win_h, |_, window, cx| {
+                                                    kp.update(cx, |st, cx| {
+                                                        st.set_value(
+                                                            chosen.display().to_string(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                    window.refresh();
+                                                });
+                                            }
+                                        })
+                                        .detach();
+                                }),
+                        ),
                     cx,
                 ))
                 .child(field_block(
@@ -810,7 +1709,7 @@ pub fn open_ssh_host_modal(
                 .gap_3p5()
                 .child(field_block(
                     "PEM / OpenSSH 私钥内容",
-                    Textarea::new(&key_pem_in).h(px(128.0)),
+                    Textarea::new(&key_pem_in).h(px(120.0)),
                     cx,
                 ))
                 .child(field_block(
@@ -819,30 +1718,61 @@ pub fn open_ssh_host_modal(
                     cx,
                 )),
             DraftAuthTab::Keychain => {
+                let quick_bar = h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        small_button("host-modal-new-kc")
+                            .secondary()
+                            .icon(LucideIcon::Plus)
+                            .label("新建身份 / 密钥…")
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                ws_new_kc.update(cx, |ws, cx| {
+                                    ws.open_keychain_dialog(None, window, cx)
+                                });
+                            }),
+                    )
+                    .child(
+                        small_button("host-modal-gen-key")
+                            .secondary()
+                            .icon(LucideIcon::Sparkles)
+                            .label("生成新 SSH 密钥…")
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                ws_gen_key.update(cx, |ws, cx| {
+                                    ws.open_generate_ssh_key_dialog(window, cx)
+                                });
+                            }),
+                    );
+
                 if keychains.is_empty() {
-                    v_flex().child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("左侧「密钥」栏暂无凭据，请先创建密钥凭据或改用密码/私钥方式。"),
-                    )
+                    v_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("资产库中暂无已保存的登录身份或 SSH 密钥，可立即创建或切换为密码/私钥方式："),
+                        )
+                        .child(quick_bar)
                 } else {
-                    v_flex().gap_1p5().child(
-                        h_flex()
-                            .flex_wrap()
-                            .gap_1()
-                            .children(keychains.iter().map(|kc| {
-                                let kid = kc.id.clone();
-                                let skc = selected_kc.clone();
-                                let active = cur_kc == kid;
-                                choice_button(SharedString::from(format!("pick-kc-{kid}")), active, cx)
-                                    .label(format!("{} ({})", kc.name, kc.kind.label()))
-                                    .on_click(move |_, window, _| {
-                                        *skc.borrow_mut() = kid.clone();
-                                        window.refresh();
-                                    })
-                            })),
-                    )
+                    v_flex()
+                        .gap_2()
+                        .child(field_block(
+                            "选择登录身份或 SSH 密钥",
+                            Select::new(&kc_select).w_full().menu_width(px(460.0)),
+                            cx,
+                        ))
+                        .children(inherited_kc_user.as_ref().map(|u| {
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(format!(
+                                    "提示：上方用户名留空时将自动使用该凭据关联账号 `{u}`"
+                                ))
+                        }))
+                        .child(quick_bar)
                 }
             }
         };
@@ -887,21 +1817,11 @@ pub fn open_ssh_host_modal(
                     .text_color(cx.theme().muted_foreground)
                     .child("暂无其他已保存主机可作为跳板机")
             } else {
-                h_flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .children(jump_candidates.iter().map(|(jid, jname)| {
-                        let jid = jid.clone();
-                        let jname = jname.clone();
-                        let sj = selected_jump.clone();
-                        let active = cur_jump == jid;
-                        choice_button(SharedString::from(format!("pick-jump-{jid}")), active, cx)
-                            .label(jname)
-                            .on_click(move |_, window, _| {
-                                *sj.borrow_mut() = jid.clone();
-                                window.refresh();
-                            })
-                    }))
+                field_block(
+                    "选择跳板机 (ProxyJump)",
+                    Select::new(&jump_select).w_full().menu_width(px(460.0)),
+                    cx,
+                )
             }),
         };
 
@@ -929,6 +1849,7 @@ pub fn open_ssh_host_modal(
             let selected_kc = selected_kc.clone();
             let selected_jump = selected_jump.clone();
             let error_msg = error_msg.clone();
+            let kc_snapshot = keychains.clone();
 
             Rc::new(move |connect_now: bool, window: &mut Window, cx: &mut App| {
                 let host_val = host_in.read(cx).value().trim().to_string();
@@ -942,33 +1863,55 @@ pub fn open_ssh_host_modal(
                     name_val = host_val.clone();
                 }
                 let port_val: u16 = port_in.read(cx).value().trim().parse().unwrap_or(22);
-                let mut user_val = user_in.read(cx).value().trim().to_string();
-                if user_val.is_empty() {
-                    user_val = "root".to_string();
-                }
 
                 let auth = match auth_tab.get() {
                     DraftAuthTab::Password => SshAuthConfig::Password,
                     DraftAuthTab::KeyPath => {
                         let p = key_path_in.read(cx).value().trim().to_string();
                         if p.is_empty() {
-                            *error_msg.borrow_mut() = Some("请填写私钥文件路径（如 ~/.ssh/id_ed25519）".into());
+                            *error_msg.borrow_mut() =
+                                Some("请填写私钥文件路径（如 ~/.ssh/id_ed25519）".into());
                             window.refresh();
                             return;
                         }
                         SshAuthConfig::PrivateKeyPath { path: p }
                     }
-                    DraftAuthTab::KeyInline => SshAuthConfig::PrivateKeyInline,
+                    DraftAuthTab::KeyInline => {
+                        let pem = key_pem_in.read(cx).value().to_string();
+                        let pp = Some(passphrase_in.read(cx).value().to_string())
+                            .filter(|s| !s.is_empty());
+                        if let Err(err) = inspect_private_key(&pem, pp.as_deref()) {
+                            *error_msg.borrow_mut() =
+                                Some(format!("私钥内容或密码短语无效：{err:#}"));
+                            window.refresh();
+                            return;
+                        }
+                        SshAuthConfig::PrivateKeyInline
+                    }
                     DraftAuthTab::Keychain => {
                         let kid = selected_kc.borrow().clone();
                         if kid.is_empty() {
-                            *error_msg.borrow_mut() = Some("请选择一个密钥库凭据".into());
+                            *error_msg.borrow_mut() = Some("请选择一个登录身份或 SSH 密钥".into());
                             window.refresh();
                             return;
                         }
                         SshAuthConfig::Keychain { keychain_id: kid }
                     }
                 };
+
+                let mut user_val = user_in.read(cx).value().trim().to_string();
+                if user_val.is_empty() {
+                    let kc_has_user = match &auth {
+                        SshAuthConfig::Keychain { keychain_id } => kc_snapshot
+                            .iter()
+                            .find(|k| &k.id == keychain_id)
+                            .is_some_and(|k| !k.username.trim().is_empty()),
+                        _ => false,
+                    };
+                    if !kc_has_user {
+                        user_val = "root".to_string();
+                    }
+                }
 
                 let proxy = match proxy_tab.get() {
                     DraftProxyTab::None => SshProxyConfig::None,
@@ -1037,11 +1980,17 @@ pub fn open_ssh_host_modal(
                 };
 
                 let saved_id = node.id.clone();
+                let saved_ok = ws.update(cx, |ws, cx| {
+                    ws.save_host_node(node, secrets, window, cx)
+                });
+                if !saved_ok {
+                    *error_msg.borrow_mut() =
+                        Some("安全凭据写入系统密钥环失败，请检查密钥环权限后重试".into());
+                    window.refresh();
+                    return;
+                }
                 let ws_after_close = ws.clone();
                 window.close_dialog(cx);
-                ws.update(cx, |ws, cx| {
-                    ws.save_host_node(node, secrets, window, cx);
-                });
                 if connect_now {
                     window.defer(cx, move |window, cx| {
                         ws_after_close.update(cx, |ws, cx| {
@@ -1064,16 +2013,7 @@ pub fn open_ssh_host_modal(
             .w(px(620.0))
             .child(
                 dialog_body()
-                    .children(cur_err.map(|msg| {
-                        div()
-                            .px_3()
-                            .py_1p5()
-                            .rounded(cx.theme().radius)
-                            .bg(cx.theme().danger.opacity(0.15))
-                            .text_xs()
-                            .text_color(cx.theme().danger)
-                            .child(msg)
-                    }))
+                    .children(cur_err.map(|msg| error_banner_el(msg, cx)))
                     .child(
                         h_flex()
                             .gap_3p5()
@@ -1085,11 +2025,17 @@ pub fn open_ssh_host_modal(
                             )
                             .child(
                                 div()
-                                    .w(px(148.0))
+                                    .w(px(136.0))
                                     .child(field_block("环境标签", Input::new(&env_in), cx)),
-                            ),
+                            )
+                            .children((!folders.is_empty()).then(|| {
+                                div().w(px(176.0)).child(field_block(
+                                    "所属分组",
+                                    Select::new(&folder_select).w_full().menu_width(px(220.0)),
+                                    cx,
+                                ))
+                            })),
                     )
-                    .children(folder_selector.map(|fs| field_block("所属分组文件夹", fs, cx)))
                     .child(
                         h_flex()
                             .gap_3p5()
@@ -1101,13 +2047,13 @@ pub fn open_ssh_host_modal(
                             )
                             .child(
                                 div()
-                                    .w(px(92.0))
+                                    .w(px(88.0))
                                     .child(field_block("端口", Input::new(&port_in), cx)),
                             )
                             .child(
                                 div()
-                                    .w(px(148.0))
-                                    .child(field_block("用户名", Input::new(&user_in), cx)),
+                                    .w(px(164.0))
+                                    .child(field_block(user_label, Input::new(&user_in), cx)),
                             ),
                     )
                     .child(field_block(
@@ -1118,7 +2064,7 @@ pub fn open_ssh_host_modal(
                                 ("auth-tab-pwd", DraftAuthTab::Password, "密码"),
                                 ("auth-tab-keypath", DraftAuthTab::KeyPath, "私钥文件"),
                                 ("auth-tab-keyinline", DraftAuthTab::KeyInline, "粘贴私钥"),
-                                ("auth-tab-kc", DraftAuthTab::Keychain, "密钥库凭据"),
+                                ("auth-tab-kc", DraftAuthTab::Keychain, "身份与密钥库"),
                             ],
                             cx,
                         ),
@@ -1182,18 +2128,24 @@ pub fn open_ssh_host_modal(
     });
 }
 
+const NO_LINKED_KEY_SENTINEL: &str = "__none__";
+
+fn current_unix_ts() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 pub fn open_keychain_modal(
     workspace: Entity<MicaWorkspace>,
     editing: Option<KeychainEntry>,
     existing_secrets: SecretPayload,
+    available_ssh_keys: Vec<KeychainEntry>,
     window: &mut Window,
     cx: &mut App,
 ) {
     let is_edit = editing.is_some();
-    let entry_id = editing
-        .as_ref()
-        .map(|e| e.id.clone())
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let init_kind = editing
         .as_ref()
         .map(|e| e.kind)
@@ -1202,16 +2154,63 @@ pub fn open_keychain_modal(
         .as_ref()
         .map(|e| e.remark.clone())
         .unwrap_or_default();
+    let init_linked_key = editing
+        .as_ref()
+        .and_then(|e| e.key_id.clone())
+        .unwrap_or_default();
+
+    let mut link_opts = vec![ModalChoice {
+        value: NO_LINKED_KEY_SENTINEL.into(),
+        label: "不绑定 SSH 密钥（仅密码认证）".into(),
+    }];
+    for sk in &available_ssh_keys {
+        let alg = sk.algorithm.as_deref().unwrap_or("SSH 密钥");
+        link_opts.push(ModalChoice {
+            value: SharedString::from(sk.id.clone()),
+            label: SharedString::from(format!("{} ({alg})", sk.name)),
+        });
+    }
+
+    let selected_linked_key = Rc::new(RefCell::new(if init_linked_key.is_empty() {
+        None
+    } else {
+        Some(init_linked_key.clone())
+    }));
+    let link_select = cx.new(|cx| {
+        let mut st = SelectState::new(SearchableVec::new(link_opts), None, window, cx);
+        let init_val: SharedString = if init_linked_key.is_empty() {
+            NO_LINKED_KEY_SENTINEL.into()
+        } else {
+            init_linked_key.into()
+        };
+        st.set_selected_value(&init_val, window, cx);
+        st
+    });
+    {
+        let slk = selected_linked_key.clone();
+        window
+            .subscribe(&link_select, cx, move |_, ev, window, _| {
+                if let SelectEvent::Confirm(Some(val)) = ev {
+                    if val.as_str() == NO_LINKED_KEY_SENTINEL {
+                        *slk.borrow_mut() = None;
+                    } else {
+                        *slk.borrow_mut() = Some(val.to_string());
+                    }
+                    window.refresh();
+                }
+            })
+            .detach();
+    }
 
     let name_in = cx.new(|cx| {
-        let mut s = InputState::new(window, cx).placeholder("例如：集群统一运维账号");
+        let mut s = InputState::new(window, cx).placeholder("例如：生产集群统一运维账号");
         if let Some(e) = &editing {
             s.set_value(e.name.clone(), window, cx);
         }
         s
     });
     let user_in = cx.new(|cx| {
-        let mut s = InputState::new(window, cx).placeholder("默认用户名（选填，如 ubuntu）");
+        let mut s = InputState::new(window, cx).placeholder("默认登录用户名（如 ubuntu / root）");
         if let Some(e) = &editing {
             s.set_value(e.username.clone(), window, cx);
         }
@@ -1226,7 +2225,7 @@ pub fn open_keychain_modal(
     });
     let pwd_in = cx.new(|cx| {
         let mut s = InputState::new(window, cx)
-            .placeholder("登录密码")
+            .placeholder("SSH 登录密码（若已绑定密钥则作为回退/次级密码，选填）")
             .masked(true);
         if let Some(p) = existing_secrets.password.clone() {
             s.set_value(p, window, cx);
@@ -1242,7 +2241,7 @@ pub fn open_keychain_modal(
     });
     let pp_in = cx.new(|cx| {
         let mut s = InputState::new(window, cx)
-            .placeholder("私钥密码短语（选填）")
+            .placeholder("私钥密码短语（无密码保护则留空）")
             .masked(true);
         if let Some(pp) = existing_secrets.passphrase.clone() {
             s.set_value(pp, window, cx);
@@ -1251,55 +2250,272 @@ pub fn open_keychain_modal(
     });
 
     let kind_cell = Rc::new(Cell::new(init_kind));
+    let error_msg = Rc::new(RefCell::new(Option::<String>::None));
+    let base_entry = editing.unwrap_or_else(|| KeychainEntry::new("", init_kind, "", ""));
 
     window.open_dialog(cx, move |dialog, _, cx| {
         let k = kind_cell.get();
+        let cur_err = error_msg.borrow().clone();
 
         let ws = workspace.clone();
-        let eid = entry_id.clone();
+        let ws_gen = workspace.clone();
+        let ws_deploy = workspace.clone();
+        let base_entry = base_entry.clone();
         let n_in = name_in.clone();
+        let n_import = name_in.clone();
         let u_in = user_in.clone();
         let r_in = remark_in.clone();
         let pw_in = pwd_in.clone();
         let pm_in = pem_in.clone();
+        let pm_import = pem_in.clone();
         let ph_in = pp_in.clone();
         let kc_save = kind_cell.clone();
+        let linked_save = selected_linked_key.clone();
+        let err_save = error_msg.clone();
+        let err_import = error_msg.clone();
+
+        let existing_pub = base_entry.public_key_openssh.clone();
+        let existing_id = base_entry.id.clone();
 
         modal_shell(dialog, cx)
             .title(if is_edit {
-                "编辑密钥凭据"
+                "编辑身份与密钥凭据"
             } else {
-                "新建密钥凭据"
+                "新建身份与密钥凭据"
             })
-            .w(px(520.0))
+            .w(px(560.0))
             .child(
                 dialog_body()
+                    .children(cur_err.map(|e| error_banner_el(e, cx)))
                     .child(form_segments(
                         &kind_cell,
                         [
-                            ("kc-kind-pwd", KeychainKind::PasswordIdentity, "账号密码"),
-                            ("kc-kind-ssh", KeychainKind::SshKey, "SSH 私钥"),
+                            ("kc-kind-pwd", KeychainKind::PasswordIdentity, "登录身份 (Identity)"),
+                            ("kc-kind-ssh", KeychainKind::SshKey, "SSH 密钥 (Private Key)"),
                         ],
                         cx,
                     ))
-                    .child(field_block("凭据名称", Input::new(&name_in), cx))
-                    .child(field_block("关联用户名", Input::new(&user_in), cx))
+                    .child(
+                        h_flex()
+                            .gap_3p5()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(field_block("凭据名称 *", Input::new(&name_in), cx)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(210.0))
+                                    .child(field_block("关联用户名", Input::new(&user_in), cx)),
+                            ),
+                    )
                     .child(match k {
-                        KeychainKind::PasswordIdentity => {
-                            field_block("密码", Input::new(&pwd_in).mask_toggle(), cx)
-                        }
-                        KeychainKind::SshKey => v_flex()
+                        KeychainKind::PasswordIdentity => v_flex()
                             .gap_3p5()
                             .child(field_block(
-                                "私钥内容 (PEM / OpenSSH)",
-                                Textarea::new(&pem_in).h(px(136.0)),
+                                "关联 SSH 密钥（支持 Termius 式「用户名 + 密钥 + 密码」组合复用）",
+                                Select::new(&link_select).w_full().menu_width(px(480.0)),
                                 cx,
                             ))
                             .child(field_block(
-                                "密码短语（选填）",
-                                Input::new(&pp_in).mask_toggle(),
+                                "登录密码 / 次级认证密码",
+                                Input::new(&pwd_in).mask_toggle(),
                                 cx,
                             )),
+                        KeychainKind::SshKey => v_flex()
+                            .gap_3()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("私钥内容 (OpenSSH / PEM)"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .child(
+                                                small_button("kc-import-pem-file")
+                                                    .secondary()
+                                                    .icon(LucideIcon::FolderOpen)
+                                                    .label("从文件导入…")
+                                                    .on_click(move |_, window, cx| {
+                                                        let rx = cx.prompt_for_paths(
+                                                            PathPromptOptions {
+                                                                files: true,
+                                                                directories: false,
+                                                                multiple: false,
+                                                                prompt: Some(
+                                                                    "选择本机 SSH 私钥文件".into(),
+                                                                ),
+                                                            },
+                                                        );
+                                                        let pm = pm_import.clone();
+                                                        let nm = n_import.clone();
+                                                        let err_st = err_import.clone();
+                                                        let win_h = window.window_handle();
+                                                        window
+                                                            .spawn(cx, async move |cx| {
+                                                                let Ok(Ok(Some(mut paths))) =
+                                                                    rx.await
+                                                                else {
+                                                                    return;
+                                                                };
+                                                                let Some(p) = paths.pop() else {
+                                                                    return;
+                                                                };
+                                                                let read_res =
+                                                                    tokio::fs::read_to_string(&p)
+                                                                        .await;
+                                                                let file_stem = p
+                                                                    .file_name()
+                                                                    .and_then(|s| s.to_str())
+                                                                    .unwrap_or("")
+                                                                    .to_string();
+                                                                let _ = cx.update_window(
+                                                                    win_h,
+                                                                    |_, window, cx| {
+                                                                        match read_res {
+                                                                            Ok(content) => {
+                                                                                *err_st
+                                                                                    .borrow_mut() =
+                                                                                    None;
+                                                                                pm.update(
+                                                                                    cx,
+                                                                                    |st, cx| {
+                                                                                        st.set_value(
+                                                                                            content,
+                                                                                            window,
+                                                                                            cx,
+                                                                                        )
+                                                                                    },
+                                                                                );
+                                                                                if nm
+                                                                                    .read(cx)
+                                                                                    .value()
+                                                                                    .trim()
+                                                                                    .is_empty()
+                                                                                    && !file_stem
+                                                                                        .is_empty()
+                                                                                {
+                                                                                    nm.update(
+                                                                                        cx,
+                                                                                        |st, cx| {
+                                                                                            st.set_value(
+                                                                                                file_stem,
+                                                                                                window,
+                                                                                                cx,
+                                                                                            )
+                                                                                        },
+                                                                                    );
+                                                                                }
+                                                                            }
+                                                                            Err(e) => {
+                                                                                *err_st
+                                                                                    .borrow_mut() =
+                                                                                    Some(format!(
+                                                                                        "读取私钥文件失败：{e}"
+                                                                                    ));
+                                                                            }
+                                                                        }
+                                                                        window.refresh();
+                                                                    },
+                                                                );
+                                                            })
+                                                            .detach();
+                                                    }),
+                                            )
+                                            .child(
+                                                small_button("kc-switch-generate-key")
+                                                    .secondary()
+                                                    .icon(LucideIcon::Sparkles)
+                                                    .label("生成新密钥对…")
+                                                    .on_click(move |_, window, cx| {
+                                                        window.close_dialog(cx);
+                                                        ws_gen.update(cx, |ws, cx| {
+                                                            ws.open_generate_ssh_key_dialog(
+                                                                window, cx,
+                                                            )
+                                                        });
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                            .child(Textarea::new(&pem_in).h(px(124.0)))
+                            .child(field_block(
+                                "私钥密码短语（选填）",
+                                Input::new(&pp_in).mask_toggle(),
+                                cx,
+                            ))
+                            .children(existing_pub.map(|pub_str| {
+                                let pub_copy = pub_str.clone();
+                                let dep_id = existing_id.clone();
+                                v_flex()
+                                    .gap_1p5()
+                                    .p_2p5()
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(cx.theme().border)
+                                    .bg(cx.theme().secondary.opacity(0.5))
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(cx.theme().foreground)
+                                                    .child("已提取 OpenSSH 公钥 (.pub)"),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        small_button("kc-modal-copy-pub")
+                                                            .secondary()
+                                                            .icon(LucideIcon::Copy)
+                                                            .label("复制公钥")
+                                                            .on_click(move |_, _, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(
+                                                                        pub_copy.clone(),
+                                                                    ),
+                                                                );
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        small_button("kc-modal-deploy-pub")
+                                                            .secondary()
+                                                            .icon(LucideIcon::Send)
+                                                            .label("部署到主机…")
+                                                            .on_click(move |_, window, cx| {
+                                                                window.close_dialog(cx);
+                                                                ws_deploy.update(cx, |ws, cx| {
+                                                                    ws.open_deploy_public_key_dialog(
+                                                                        Some(dep_id.clone()),
+                                                                        Vec::new(),
+                                                                        window,
+                                                                        cx,
+                                                                    )
+                                                                });
+                                                            }),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(pub_str),
+                                    )
+                            })),
                     })
                     .child(field_block("备注", Input::new(&remark_in), cx)),
             )
@@ -1317,26 +2533,552 @@ pub fn open_keychain_modal(
                             .on_click(move |_, window, cx| {
                                 let name = n_in.read(cx).value().trim().to_string();
                                 if name.is_empty() {
+                                    *err_save.borrow_mut() = Some("请填写凭据名称".into());
+                                    window.refresh();
                                     return;
                                 }
-                                let entry = KeychainEntry {
-                                    id: eid.clone(),
+                                let chosen_kind = kc_save.get();
+                                let password = Some(pw_in.read(cx).value().to_string())
+                                    .filter(|s| !s.is_empty());
+                                let pem = Some(pm_in.read(cx).value().to_string())
+                                    .filter(|s| !s.trim().is_empty());
+                                let passphrase = Some(ph_in.read(cx).value().to_string())
+                                    .filter(|s| !s.is_empty());
+
+                                let mut entry = KeychainEntry {
                                     name,
-                                    kind: kc_save.get(),
+                                    kind: chosen_kind,
                                     username: u_in.read(cx).value().trim().to_string(),
                                     remark: r_in.read(cx).value().trim().to_string(),
+                                    created_at_unix: base_entry
+                                        .created_at_unix
+                                        .or_else(|| Some(current_unix_ts())),
+                                    ..base_entry.clone()
                                 };
+
+                                match chosen_kind {
+                                    KeychainKind::PasswordIdentity => {
+                                        let linked = linked_save.borrow().clone();
+                                        if linked.is_none() && password.is_none() {
+                                            *err_save.borrow_mut() = Some(
+                                                "登录身份至少需要绑定一把 SSH 密钥或填写登录密码"
+                                                    .into(),
+                                            );
+                                            window.refresh();
+                                            return;
+                                        }
+                                        entry.key_id = linked;
+                                        entry.algorithm = None;
+                                        entry.public_key_openssh = None;
+                                        entry.fingerprint_sha256 = None;
+                                    }
+                                    KeychainKind::SshKey => {
+                                        let Some(ref pem_str) = pem else {
+                                            *err_save.borrow_mut() =
+                                                Some("请粘贴或导入 SSH 私钥内容".into());
+                                            window.refresh();
+                                            return;
+                                        };
+                                        match inspect_private_key(pem_str, passphrase.as_deref()) {
+                                            Ok(meta) => {
+                                                entry.key_id = None;
+                                                entry.algorithm = Some(meta.algorithm);
+                                                entry.public_key_openssh =
+                                                    Some(meta.public_key_openssh);
+                                                entry.fingerprint_sha256 =
+                                                    Some(meta.fingerprint_sha256);
+                                            }
+                                            Err(err) => {
+                                                *err_save.borrow_mut() = Some(format!(
+                                                    "解析 SSH 私钥失败（请检查格式或密码短语）：{err:#}"
+                                                ));
+                                                window.refresh();
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
+
                                 let payload = SecretPayload {
-                                    password: Some(pw_in.read(cx).value().to_string())
-                                        .filter(|s| !s.is_empty()),
-                                    private_key_pem: Some(pm_in.read(cx).value().to_string())
-                                        .filter(|s| !s.trim().is_empty()),
-                                    passphrase: Some(ph_in.read(cx).value().to_string())
-                                        .filter(|s| !s.is_empty()),
+                                    password: if chosen_kind == KeychainKind::PasswordIdentity {
+                                        password
+                                    } else {
+                                        None
+                                    },
+                                    private_key_pem: if chosen_kind == KeychainKind::SshKey {
+                                        pem
+                                    } else {
+                                        None
+                                    },
+                                    passphrase: if chosen_kind == KeychainKind::SshKey {
+                                        passphrase
+                                    } else {
+                                        None
+                                    },
                                     proxy_password: None,
                                 };
+
+                                let saved_ok = ws.update(cx, |ws, cx| {
+                                    ws.save_keychain(entry, payload, window, cx)
+                                });
+                                if !saved_ok {
+                                    *err_save.borrow_mut() =
+                                        Some("保存凭据到安全存储失败，请检查密钥环权限".into());
+                                    window.refresh();
+                                    return;
+                                }
                                 window.close_dialog(cx);
-                                ws.update(cx, |ws, cx| ws.save_keychain(entry, payload, window, cx));
+                            }),
+                    ),
+            )
+    });
+}
+
+pub fn open_generate_ssh_key_modal(
+    workspace: Entity<MicaWorkspace>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let alg_cell = Rc::new(Cell::new(SshKeyAlgorithm::Ed25519));
+    let generating = Rc::new(Cell::new(false));
+    let error_msg = Rc::new(RefCell::new(Option::<String>::None));
+
+    let name_in = cx.new(|cx| {
+        let mut s = InputState::new(window, cx).placeholder("例如：运维主密钥 Ed25519");
+        s.set_value("Ed25519 主密钥".to_string(), window, cx);
+        s
+    });
+    let user_in =
+        cx.new(|cx| InputState::new(window, cx).placeholder("选填，默认登录用户名（如 root / ubuntu）"));
+    let comment_in = cx.new(|cx| {
+        let mut s = InputState::new(window, cx).placeholder("选填，公钥尾部注释");
+        s.set_value("mica-term".to_string(), window, cx);
+        s
+    });
+    let pp_in = cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder("选填，使用密码短语加密保护私钥")
+            .masked(true)
+    });
+    let first_focus = Cell::new(true);
+
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if first_focus.replace(false) {
+            name_in.focus_handle(cx).focus(window, cx);
+        }
+        let is_busy = generating.get();
+        let cur_err = error_msg.borrow().clone();
+
+        let ws_gen = workspace.clone();
+        let alg_save = alg_cell.clone();
+        let busy_save = generating.clone();
+        let err_save = error_msg.clone();
+        let n_in = name_in.clone();
+        let u_in = user_in.clone();
+        let c_in = comment_in.clone();
+        let p_in = pp_in.clone();
+
+        modal_shell(dialog, cx)
+            .title("生成 SSH 密钥对")
+            .w(px(540.0))
+            .child(
+                dialog_body()
+                    .children(cur_err.map(|e| error_banner_el(e, cx)))
+                    .child(field_block(
+                        "加密算法",
+                        form_segments(
+                            &alg_cell,
+                            [
+                                ("alg-ed25519", SshKeyAlgorithm::Ed25519, "Ed25519 (推荐)"),
+                                ("alg-p256", SshKeyAlgorithm::EcdsaP256, "ECDSA P-256"),
+                                ("alg-p384", SshKeyAlgorithm::EcdsaP384, "ECDSA P-384"),
+                                ("alg-rsa4096", SshKeyAlgorithm::Rsa4096, "RSA 4096"),
+                                ("alg-rsa2048", SshKeyAlgorithm::Rsa2048, "RSA 2048"),
+                            ],
+                            cx,
+                        ),
+                        cx,
+                    ))
+                    .child(
+                        h_flex()
+                            .gap_3p5()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(field_block("密钥名称 *", Input::new(&name_in), cx)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(196.0))
+                                    .child(field_block("默认用户名", Input::new(&user_in), cx)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_3p5()
+                            .child(
+                                div().flex_1().child(field_block(
+                                    "公钥注释 (Comment)",
+                                    Input::new(&comment_in),
+                                    cx,
+                                )),
+                            )
+                            .child(
+                                div().flex_1().child(field_block(
+                                    "私钥密码短语（选填）",
+                                    Input::new(&pp_in).mask_toggle(),
+                                    cx,
+                                )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("生成的私钥将加密保存在本机安全密钥环中，同时自动复制 .pub 公钥并支持一键部署到服务器。"),
+                    ),
+            )
+            .footer(
+                modal_footer(cx)
+                    .child(
+                        footer_button("gen-key-cancel")
+                            .disabled(is_busy)
+                            .label("取消")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        footer_button("gen-key-ok")
+                            .primary()
+                            .disabled(is_busy)
+                            .label(if is_busy { "正在生成密钥对…" } else { "生成并保存" })
+                            .on_click(move |_, window, cx| {
+                                if busy_save.get() {
+                                    return;
+                                }
+                                let name = n_in.read(cx).value().trim().to_string();
+                                if name.is_empty() {
+                                    *err_save.borrow_mut() = Some("请填写密钥名称".into());
+                                    window.refresh();
+                                    return;
+                                }
+                                let username = u_in.read(cx).value().trim().to_string();
+                                let comment = c_in.read(cx).value().trim().to_string();
+                                let passphrase = Some(p_in.read(cx).value().to_string())
+                                    .filter(|s| !s.is_empty());
+                                let alg = alg_save.get();
+                                let rt = ws_gen.read(cx).tokio_handle();
+                                let pass_for_gen = passphrase.clone();
+
+                                busy_save.set(true);
+                                *err_save.borrow_mut() = None;
+                                window.refresh();
+
+                                let busy_done = busy_save.clone();
+                                let err_done = err_save.clone();
+                                let ws_done = ws_gen.clone();
+                                let gen_task = rt.spawn_blocking(move || {
+                                    generate_ssh_keypair(alg, &comment, pass_for_gen.as_deref())
+                                });
+
+                                window
+                                    .spawn(cx, async move |cx| {
+                                        let res = gen_task
+                                            .await
+                                            .map_err(anyhow::Error::from)
+                                            .and_then(|r| r);
+                                        let _ = cx.update(|window, cx| {
+                                            busy_done.set(false);
+                                            match res {
+                                                Ok(generated) => {
+                                                    let pub_copy =
+                                                        generated.meta.public_key_openssh.clone();
+                                                    let mut entry = KeychainEntry::new(
+                                                        name,
+                                                        KeychainKind::SshKey,
+                                                        username,
+                                                        "",
+                                                    );
+                                                    entry.algorithm =
+                                                        Some(generated.meta.algorithm);
+                                                    entry.public_key_openssh =
+                                                        Some(generated.meta.public_key_openssh);
+                                                    entry.fingerprint_sha256 =
+                                                        Some(generated.meta.fingerprint_sha256);
+                                                    entry.created_at_unix = Some(current_unix_ts());
+                                                    let new_id = entry.id.clone();
+
+                                                    let secrets = SecretPayload {
+                                                        password: None,
+                                                        private_key_pem: Some(
+                                                            generated
+                                                                .private_key_openssh
+                                                                .to_string(),
+                                                        ),
+                                                        passphrase,
+                                                        proxy_password: None,
+                                                    };
+                                                    let ok = ws_done.update(cx, |ws, cx| {
+                                                        let saved = ws.save_keychain(
+                                                            entry, secrets, window, cx,
+                                                        );
+                                                        if saved {
+                                                            ws.selected_vault_identity_id =
+                                                                Some(new_id);
+                                                        }
+                                                        saved
+                                                    });
+                                                    if ok {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(pub_copy),
+                                                        );
+                                                        window.close_dialog(cx);
+                                                        window.push_notification(
+                                                            Notification::success(format!(
+                                                                "已生成 {} 密钥对，公钥已自动复制到剪贴板",
+                                                                alg.label()
+                                                            )),
+                                                            cx,
+                                                        );
+                                                    } else {
+                                                        *err_done.borrow_mut() = Some(
+                                                            "保存新密钥到安全密钥环失败".into(),
+                                                        );
+                                                        window.refresh();
+                                                    }
+                                                }
+                                                Err(err) => {
+                                                    *err_done.borrow_mut() =
+                                                        Some(format!("生成密钥失败：{err:#}"));
+                                                    window.refresh();
+                                                }
+                                            }
+                                        });
+                                    })
+                                    .detach();
+                            }),
+                    ),
+            )
+    });
+}
+
+pub fn open_deploy_public_key_modal(
+    workspace: Entity<MicaWorkspace>,
+    all_kc: Vec<KeychainEntry>,
+    hosts: Vec<HostNode>,
+    initial_keychain_id: Option<String>,
+    preselected_host_ids: Vec<String>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let ssh_keys: Vec<KeychainEntry> = all_kc
+        .iter()
+        .filter(|k| k.kind == KeychainKind::SshKey && k.public_key_openssh.is_some())
+        .cloned()
+        .collect();
+
+    if ssh_keys.is_empty() {
+        window.push_notification(
+            Notification::info("暂无带公钥的 SSH 密钥，请先生成或导入一把 SSH 密钥"),
+            cx,
+        );
+        open_generate_ssh_key_modal(workspace, window, cx);
+        return;
+    }
+
+    let chosen_key_id = initial_keychain_id
+        .filter(|id| ssh_keys.iter().any(|k| &k.id == id))
+        .unwrap_or_else(|| ssh_keys[0].id.clone());
+    let selected_key = Rc::new(RefCell::new(chosen_key_id.clone()));
+
+    let key_opts: Vec<ModalChoice> = ssh_keys
+        .iter()
+        .map(|k| ModalChoice {
+            value: SharedString::from(k.id.clone()),
+            label: SharedString::from(format!(
+                "{} ({})",
+                k.name,
+                k.algorithm.as_deref().unwrap_or("SSH 密钥")
+            )),
+        })
+        .collect();
+    let key_select = cx.new(|cx| {
+        let mut st = SelectState::new(SearchableVec::new(key_opts), None, window, cx);
+        let v = SharedString::from(chosen_key_id.clone());
+        st.set_selected_value(&v, window, cx);
+        st
+    });
+    {
+        let sk = selected_key.clone();
+        window
+            .subscribe(&key_select, cx, move |_, ev, window, _| {
+                if let SelectEvent::Confirm(Some(val)) = ev {
+                    *sk.borrow_mut() = val.to_string();
+                    window.refresh();
+                }
+            })
+            .detach();
+    }
+
+    let selected_hosts = Rc::new(RefCell::new(preselected_host_ids));
+    let switch_auth = Rc::new(Cell::new(true));
+
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let cur_kid = selected_key.borrow().clone();
+        let cur_hosts = selected_hosts.borrow().clone();
+        let cur_switch = switch_auth.get();
+
+        let sel_all = selected_hosts.clone();
+        let all_ids: Vec<String> = hosts.iter().map(|h| h.id.clone()).collect();
+        let sel_none = selected_hosts.clone();
+        let sw_toggle = switch_auth.clone();
+
+        let ws_deploy = workspace.clone();
+        let kid_ok = cur_kid.clone();
+        let hosts_ok = selected_hosts.clone();
+        let sw_ok = switch_auth.clone();
+
+        let host_rows: Vec<AnyElement> = hosts
+            .iter()
+            .enumerate()
+            .map(|(ix, h)| {
+                let hid = h.id.clone();
+                let checked = cur_hosts.contains(&hid);
+                let sel_cell = selected_hosts.clone();
+                let endpoint = h
+                    .as_host()
+                    .map(|c| c.effective_endpoint_label(&all_kc))
+                    .unwrap_or_default();
+                h_flex()
+                    .px_3()
+                    .py_2()
+                    .gap_2p5()
+                    .items_center()
+                    .justify_between()
+                    .when(ix > 0, |el| el.border_t_1().border_color(cx.theme().border))
+                    .child(
+                        Checkbox::new(("deploy-host-chk", ix))
+                            .checked(checked)
+                            .label(h.name.clone())
+                            .on_change(move |val, window, _| {
+                                let mut g = sel_cell.borrow_mut();
+                                if *val {
+                                    if !g.contains(&hid) {
+                                        g.push(hid.clone());
+                                    }
+                                } else {
+                                    g.retain(|x| x != &hid);
+                                }
+                                window.refresh();
+                            }),
+                    )
+                    .child(
+                        div()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(endpoint),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        modal_shell(dialog, cx)
+            .title("部署 SSH 公钥到服务器 (ssh-copy-id)")
+            .w(px(540.0))
+            .child(
+                dialog_body()
+                    .child(field_block(
+                        "要部署的 SSH 公钥",
+                        Select::new(&key_select).w_full().menu_width(px(460.0)),
+                        cx,
+                    ))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!("目标主机（已选 {} 台）", cur_hosts.len())),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        small_button("deploy-sel-all")
+                                            .secondary()
+                                            .label("全选")
+                                            .on_click(move |_, window, _| {
+                                                *sel_all.borrow_mut() = all_ids.clone();
+                                                window.refresh();
+                                            }),
+                                    )
+                                    .child(
+                                        small_button("deploy-sel-none")
+                                            .secondary()
+                                            .label("清空")
+                                            .on_click(move |_, window, _| {
+                                                sel_none.borrow_mut().clear();
+                                                window.refresh();
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(if host_rows.is_empty() {
+                        div()
+                            .py_6()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("暂无已保存的 SSH 主机，请先添加主机。")
+                            .into_any_element()
+                    } else {
+                        div()
+                            .max_h(px(260.0))
+                            .overflow_y_scrollbar()
+                            .child(macos_inset_group(cx).children(host_rows))
+                            .into_any_element()
+                    })
+                    .child(
+                        Switch::new("deploy-switch-auth")
+                            .checked(cur_switch)
+                            .label("部署成功后自动将主机认证切换为此 SSH 密钥")
+                            .on_change(move |val, window, _| {
+                                sw_toggle.set(*val);
+                                window.refresh();
+                            }),
+                    ),
+            )
+            .footer(
+                modal_footer(cx)
+                    .child(
+                        footer_button("deploy-cancel")
+                            .label("取消")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        footer_button("deploy-ok")
+                            .primary()
+                            .disabled(cur_hosts.is_empty())
+                            .label("立即部署公钥")
+                            .on_click(move |_, window, cx| {
+                                let targets = hosts_ok.borrow().clone();
+                                if targets.is_empty() {
+                                    return;
+                                }
+                                let switch_after = sw_ok.get();
+                                let kid = kid_ok.clone();
+                                window.close_dialog(cx);
+                                ws_deploy.update(cx, |ws, cx| {
+                                    ws.deploy_public_key_to_hosts(
+                                        kid,
+                                        targets,
+                                        switch_after,
+                                        window,
+                                        cx,
+                                    );
+                                });
                             }),
                     ),
             )
@@ -1378,11 +3120,14 @@ pub fn open_snippet_modal(
         s
     });
     let auto_enter = Rc::new(Cell::new(init_auto));
+    let error_msg = Rc::new(RefCell::new(Option::<String>::None));
 
     window.open_dialog(cx, move |dialog, _, cx| {
         let checked = auto_enter.get();
+        let cur_err = error_msg.borrow().clone();
         let ae_toggle = auto_enter.clone();
         let ae_save = auto_enter.clone();
+        let err_save = error_msg.clone();
         let ws = workspace.clone();
         let id_save = sid.clone();
         let t_in = title_in.clone();
@@ -1395,14 +3140,27 @@ pub fn open_snippet_modal(
             } else {
                 "新建命令片段"
             })
-            .w(px(520.0))
+            .w(px(540.0))
             .child(
                 dialog_body()
-                    .child(field_block("片段名称", Input::new(&title_in), cx))
-                    .child(field_block("分组标签", Input::new(&group_in), cx))
+                    .children(cur_err.map(|e| error_banner_el(e, cx)))
+                    .child(
+                        h_flex()
+                            .gap_3p5()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(field_block("片段名称 *", Input::new(&title_in), cx)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(190.0))
+                                    .child(field_block("分组标签", Input::new(&group_in), cx)),
+                            ),
+                    )
                     .child(field_block(
-                        "Shell 命令内容",
-                        Textarea::new(&cmd_in).h(px(136.0)),
+                        "Shell 命令内容（完整保留多行缩进，投递时按目标终端括号粘贴模式安全编码）",
+                        Textarea::new(&cmd_in).h(px(144.0)),
                         cx,
                     ))
                     .child(
@@ -1428,15 +3186,19 @@ pub fn open_snippet_modal(
                             .label("保存片段")
                             .on_click(move |_, window, cx| {
                                 let title = t_in.read(cx).value().trim().to_string();
-                                let command = c_in.read(cx).value().trim().to_string();
-                                if title.is_empty() || command.is_empty() {
+                                // Preserve exact leading/trailing script indentation (Python/YAML/Heredoc)
+                                let raw_command = c_in.read(cx).value().to_string();
+                                if title.is_empty() || raw_command.trim().is_empty() {
+                                    *err_save.borrow_mut() =
+                                        Some("请填写片段名称和命令内容".into());
+                                    window.refresh();
                                     return;
                                 }
                                 let item = SnippetItem {
                                     id: id_save.clone(),
                                     title,
                                     group: g_in.read(cx).value().trim().to_string(),
-                                    command,
+                                    command: raw_command,
                                     auto_enter: ae_save.get(),
                                 };
                                 window.close_dialog(cx);

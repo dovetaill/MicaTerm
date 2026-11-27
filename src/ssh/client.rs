@@ -14,10 +14,11 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::domain::expand_tilde_path;
 use crate::domain::models::{ResolvedAuthMaterial, ResolvedProxyHop, ResolvedSshConfig};
-use crate::sftp::SftpService;
+use crate::sftp::{SftpService, posix_sh_quote};
 use crate::ssh::known_hosts::{KnownHostStatus, KnownHostsStore};
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+pub(crate) const SSH_EXEC_TIMEOUT: Duration = Duration::from_secs(30);
 
 trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
@@ -37,8 +38,11 @@ pub enum SshSessionEvent {
     HostKeyPrompt(SshHostKeyPrompt),
     Connected {
         sftp: SftpService,
+        initial_dir: Option<String>,
+    },
+    RemoteHomeResolved {
         initial_dir: String,
-        home_dir: Option<String>,
+        home_dir: String,
     },
     Output(Vec<u8>),
     Disconnected(Option<String>),
@@ -51,7 +55,7 @@ pub enum SshClientCommand {
     Disconnect,
 }
 
-pub(crate) struct SshClientHandler {
+pub struct SshClientHandler {
     host: String,
     port: u16,
     known_hosts: KnownHostsStore,
@@ -168,14 +172,14 @@ impl Drop for SshClientSession {
     }
 }
 
-async fn run_ssh_session(
-    config: ResolvedSshConfig,
+async fn connect_authenticated_ssh_handle(
+    config: &ResolvedSshConfig,
     known_hosts: KnownHostsStore,
-    rows: u16,
-    cols: u16,
-    event_tx: mpsc::UnboundedSender<SshSessionEvent>,
-    mut cmd_rx: mpsc::UnboundedReceiver<SshClientCommand>,
-) -> Result<()> {
+    event_tx: &mpsc::UnboundedSender<SshSessionEvent>,
+) -> Result<(
+    client::Handle<SshClientHandler>,
+    Vec<client::Handle<SshClientHandler>>,
+)> {
     let client_cfg = Arc::new(client::Config {
         inactivity_timeout: None,
         keepalive_interval: Some(KEEPALIVE_INTERVAL),
@@ -185,7 +189,7 @@ async fn run_ssh_session(
     });
 
     let mut upstream_handles: Vec<client::Handle<SshClientHandler>> = Vec::new();
-    let first_target = next_hop_endpoint(&config, 0);
+    let first_target = next_hop_endpoint(config, 0);
 
     let mut stream: BoxedStream = match config.proxy_hops.first() {
         Some(ResolvedProxyHop::Socks5 {
@@ -275,7 +279,7 @@ async fn run_ssh_session(
                 .with_context(|| format!("跳板机 `{}` SSH 握手失败", jump.host))?;
             authenticate_ssh(&mut jump_handle, jump).await?;
 
-            let (next_host, next_port) = next_hop_endpoint(&config, idx + 1);
+            let (next_host, next_port) = next_hop_endpoint(config, idx + 1);
             let _ = event_tx.send(SshSessionEvent::Step(format!(
                 "正在通过跳板机转发至 {next_host}:{next_port}..."
             )));
@@ -303,9 +307,20 @@ async fn run_ssh_session(
         .await
         .with_context(|| format!("SSH 握手失败 `{}:{}`", config.host, config.port))?;
     tracing::debug!(host = %config.host, user = %config.user, "SSH 密钥交换完成，开始用户身份认证");
-    authenticate_ssh(&mut handle, &config).await?;
-    tracing::info!(host = %config.host, user = %config.user, "SSH 用户认证通过，正在打开 PTY 与 SFTP 通道");
+    authenticate_ssh(&mut handle, config).await?;
+    Ok((handle, upstream_handles))
+}
 
+async fn run_ssh_session(
+    config: ResolvedSshConfig,
+    known_hosts: KnownHostsStore,
+    rows: u16,
+    cols: u16,
+    event_tx: mpsc::UnboundedSender<SshSessionEvent>,
+    mut cmd_rx: mpsc::UnboundedReceiver<SshClientCommand>,
+) -> Result<()> {
+    let (handle, upstream_handles) =
+        connect_authenticated_ssh_handle(&config, known_hosts, &event_tx).await?;
     let handle = Arc::new(handle);
     let channel = handle
         .channel_open_session()
@@ -330,24 +345,24 @@ async fn run_ssh_session(
         .await
         .context("启动远程 Shell 失败")?;
 
-    let sftp = SftpService::from_ssh_handle(Arc::clone(&handle));
-    let home_dir = match sftp.canonicalize(".").await {
-        Ok(home) => Some(home),
-        Err(err) => {
-            tracing::warn!(host = %config.host, error = %format!("{err:#}"), "无法获取 SFTP 主目录");
-            None
-        }
-    };
-    let initial_dir = if !config.default_remote_dir.is_empty() {
-        config.default_remote_dir.clone()
-    } else {
-        home_dir.clone().unwrap_or_else(|| "/".to_string())
-    };
-
+    let sftp = SftpService::from_ssh_handle(Arc::clone(&handle), config.default_remote_dir);
     let _ = event_tx.send(SshSessionEvent::Connected {
-        sftp,
-        initial_dir,
-        home_dir,
+        sftp: sftp.clone(),
+        initial_dir: sftp.configured_initial_dir().map(str::to_owned),
+    });
+    let home_tx = event_tx.clone();
+    let probe = tokio::spawn(async move {
+        match sftp.resolve_home_and_initial_dir().await {
+            Ok((home_dir, initial_dir)) => {
+                let _ = home_tx.send(SshSessionEvent::RemoteHomeResolved {
+                    initial_dir,
+                    home_dir,
+                });
+            }
+            Err(err) => {
+                tracing::warn!(host = %config.host, error = %format!("{err:#}"), "无法获取 SFTP 主目录")
+            }
+        }
     });
 
     let (mut read_half, write_half) = channel.split();
@@ -366,6 +381,10 @@ async fn run_ssh_session(
                     }
                     Some(ChannelMsg::ExitStatus { exit_status }) => {
                         disconnect_reason = Some(format!("远程进程已退出 (code {exit_status})"));
+                    }
+                    Some(ChannelMsg::Failure) => {
+                        disconnect_reason = Some("服务器拒绝启动远程 Shell".into());
+                        break;
                     }
                     Some(ChannelMsg::Eof | ChannelMsg::Close) | None => {
                         break;
@@ -396,6 +415,12 @@ async fn run_ssh_session(
         }
     }
 
+    probe.abort();
+    if let Err(err) = probe.await
+        && !err.is_cancelled()
+    {
+        tracing::warn!(error = %err, "SFTP 主目录探测任务异常退出");
+    }
     drop(upstream_handles);
     let _ = event_tx.send(SshSessionEvent::Disconnected(disconnect_reason));
     Ok(())
@@ -435,24 +460,251 @@ async fn authenticate_ssh(
         ResolvedAuthMaterial::PrivateKeyInline {
             private_key_pem,
             passphrase,
+            fallback_password,
         } => {
             let key = keys::decode_secret_key(private_key_pem, passphrase.as_deref())
                 .context("解析内联 SSH 私钥失败（请检查密钥格式或密码短语）")?;
             let rsa_hash = handle.best_supported_rsa_hash().await?.flatten();
-            handle
+            let result = handle
                 .authenticate_publickey(
                     cfg.user.clone(),
                     PrivateKeyWithHashAlg::new(Arc::new(key), rsa_hash),
                 )
                 .await
-                .context("SSH 内联私钥认证失败")?
+                .context("SSH 内联私钥认证失败")?;
+            if let AuthResult::Failure {
+                remaining_methods, ..
+            } = &result
+                && remaining_methods.contains(&russh::MethodKind::Password)
+                && let Some(password) = fallback_password
+            {
+                handle
+                    .authenticate_password(cfg.user.as_str(), password.as_str())
+                    .await
+                    .context("SSH 次级密码认证请求失败")?
+            } else {
+                result
+            }
         }
     };
 
-    if !result.success() {
-        bail!("服务器拒绝了用户 `{}` 的认证凭据", cfg.user);
+    if let AuthResult::Failure {
+        remaining_methods,
+        partial_success,
+    } = result
+    {
+        bail!(
+            "服务器拒绝了用户 `{}` 的认证凭据 (remaining_methods={remaining_methods:?}, partial_success={partial_success})",
+            cfg.user
+        );
     }
     Ok(())
+}
+
+#[derive(Debug)]
+pub struct SshExecOutput {
+    pub exit_status: Option<u32>,
+    pub exit_signal: Option<String>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+const MAX_EXEC_CAPTURE_BYTES: usize = 256 * 1024;
+
+fn append_bounded(buf: &mut Vec<u8>, chunk: &[u8], truncated: &mut bool) {
+    let remaining = MAX_EXEC_CAPTURE_BYTES.saturating_sub(buf.len());
+    if chunk.len() <= remaining {
+        buf.extend_from_slice(chunk);
+    } else {
+        buf.extend_from_slice(&chunk[..remaining]);
+        *truncated = true;
+    }
+}
+
+pub(crate) async fn exec_ssh_command(
+    handle: &client::Handle<SshClientHandler>,
+    command: &str,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<SshExecOutput> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut channel = tokio::time::timeout_at(deadline, handle.channel_open_session())
+        .await
+        .context("打开 SSH exec 通道超时")?
+        .context("打开 SSH exec 通道失败")?;
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let (mut stdout_truncated, mut stderr_truncated) = (false, false);
+    let (mut exit_status, mut exit_signal) = (None, None);
+    let run = async {
+        channel
+            .exec(true, command)
+            .await
+            .context("发送 SSH exec 请求失败")?;
+        if let Some(input) = stdin_bytes {
+            channel
+                .data(input)
+                .await
+                .context("写入远端命令标准输入失败")?;
+        }
+        channel.eof().await.context("关闭远端命令标准输入失败")?;
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => {
+                    append_bounded(&mut stdout, &data, &mut stdout_truncated)
+                }
+                ChannelMsg::ExtendedData { data, ext: 1 } => {
+                    append_bounded(&mut stderr, &data, &mut stderr_truncated)
+                }
+                ChannelMsg::ExitStatus { exit_status: code } => exit_status = Some(code),
+                ChannelMsg::ExitSignal {
+                    signal_name,
+                    error_message,
+                    ..
+                } => {
+                    exit_signal = Some(format!("{signal_name:?} {error_message}"));
+                }
+                ChannelMsg::Failure => bail!("服务器拒绝 SSH exec 请求"),
+                ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        Ok(())
+    };
+    let result = tokio::time::timeout_at(deadline, run).await;
+    if !matches!(result, Ok(Ok(()))) {
+        // ChannelStream sends CLOSE on drop, including when the remote command times out.
+        drop(channel.into_stream());
+    }
+    let mut stderr = String::from_utf8_lossy(&stderr).into_owned();
+    if stderr_truncated {
+        stderr.push_str("\n... (输出过长已截断)");
+    }
+    let run = result.with_context(|| format!("远端命令超时 ({timeout:?}) {}", stderr.trim()))?;
+    if let Err(err) = run {
+        return Err(if stderr.trim().is_empty() {
+            err
+        } else {
+            err.context(stderr.trim().to_owned())
+        });
+    }
+    if exit_status != Some(0) || exit_signal.is_some() {
+        bail!(
+            "远端命令失败 (exit_status={exit_status:?}, exit_signal={exit_signal:?}) {}",
+            stderr.trim()
+        );
+    }
+    let mut stdout = String::from_utf8_lossy(&stdout).into_owned();
+    if stdout_truncated {
+        stdout.push_str("\n... (输出过长已截断)");
+    }
+    Ok(SshExecOutput {
+        stdout,
+        stderr,
+        exit_status,
+        exit_signal,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyDeployOutcome {
+    Installed,
+    AlreadyPresent,
+}
+
+const INSTALL_PUBLIC_KEY: &str = r#"
+umask 077
+dir="$HOME/.ssh"
+auth="$dir/authorized_keys"
+IFS= read -r line
+alg=${line%% *}
+rest=${line#* }
+blob=${rest%% *}
+mkdir -p -m 700 "$dir"
+if [ ! -e "$auth" ]; then
+    (set -C; : > "$auth")
+    chmod 600 "$auth"
+fi
+present=$(LC_ALL=C awk -v alg="$alg" -v blob="$blob" '
+    /^[[:blank:]]*#/ { next }
+    {
+        sub(/^[[:blank:]]*/, "")
+        sub(/\r$/, "")
+        if ($1 != alg) {
+            # OpenSSH ends options at the first unquoted blank and skips each backslash-quote pair.
+            quoted=0
+            for (i=1; i<=length($0); i++) {
+                c=substr($0, i, 1)
+                if (c == "\\" && substr($0, i+1, 1) == "\"") i++
+                else if (c == "\"") quoted=!quoted
+                else if (!quoted && c ~ /[[:blank:]]/) break
+            }
+            $0=substr($0, i)
+        }
+        if ($1 == alg && $2 == blob) { found=1; exit }
+    }
+    END { print found+0 }
+' "$auth")
+if [ "$present" = 1 ]; then
+    printf '%s\n' ALREADY_PRESENT
+else
+    if [ -s "$auth" ]; then
+        last=$(tail -c 1 "$auth" && printf .)
+        if [ "$last" != "$(printf '\n.')" ]; then printf '\n' >> "$auth"; fi
+    fi
+    printf '%s\n' "$line" >> "$auth"
+    printf '%s\n' INSTALLED
+fi
+"#;
+
+fn deployment_input(public_key_line: &str) -> Result<String> {
+    let line = public_key_line.trim();
+    let public = keys::PublicKey::from_openssh(line).context("解析待部署的 SSH 公钥失败")?;
+    // ssh-key accepts arbitrary comments; authorized_keys requires exactly one record.
+    if line.contains(['\r', '\n', '\0']) {
+        bail!("待部署的公钥必须是单行 OpenSSH 记录");
+    }
+    Ok(format!("{}\n", public.to_openssh()?))
+}
+
+async fn install_public_key(
+    handle: &client::Handle<SshClientHandler>,
+    input: &str,
+) -> Result<KeyDeployOutcome> {
+    let command = format!("sh -eu -c {}", posix_sh_quote(INSTALL_PUBLIC_KEY));
+    let output =
+        exec_ssh_command(handle, &command, Some(input.as_bytes()), SSH_EXEC_TIMEOUT).await?;
+    match output.stdout.trim() {
+        "INSTALLED" => Ok(KeyDeployOutcome::Installed),
+        "ALREADY_PRESENT" => Ok(KeyDeployOutcome::AlreadyPresent),
+        other => bail!("公钥部署返回未知结果 {other:?} {}", output.stderr.trim()),
+    }
+}
+
+pub async fn deploy_public_key_on_handle(
+    handle: &client::Handle<SshClientHandler>,
+    public_key_line: &str,
+) -> Result<KeyDeployOutcome> {
+    install_public_key(handle, &deployment_input(public_key_line)?).await
+}
+
+pub async fn deploy_public_key_to_host(
+    config: ResolvedSshConfig,
+    known_hosts: KnownHostsStore,
+    public_key_line: String,
+    event_tx: mpsc::UnboundedSender<SshSessionEvent>,
+) -> Result<KeyDeployOutcome> {
+    let input = deployment_input(&public_key_line)?;
+    let (handle, upstream_handles) =
+        connect_authenticated_ssh_handle(&config, known_hosts, &event_tx).await?;
+    let result = install_public_key(&handle, &input).await;
+    if let Err(err) = handle
+        .disconnect(Disconnect::ByApplication, "deployment finished", "en")
+        .await
+    {
+        tracing::warn!(error = %err, "结束公钥部署连接失败");
+    }
+    drop(upstream_handles);
+    result
 }
 
 async fn negotiate_socks5(
@@ -599,4 +851,251 @@ fn base64_encode(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti";
+
+    #[test]
+    fn deployment_accepts_exactly_one_valid_record() {
+        assert!(deployment_input("bad key").is_err());
+        assert!(deployment_input(&format!("{KEY} first\n{KEY} second")).is_err());
+        assert_eq!(
+            deployment_input(&format!("  {KEY} test \n")).unwrap(),
+            format!("{KEY} test\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn negotiated_password_and_exec_results_follow_the_wire() {
+        use russh::{Channel, ChannelId, MethodKind, MethodSet, server};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Peer {
+            password_calls: Arc<AtomicUsize>,
+            command: Vec<u8>,
+        }
+        impl server::Handler for Peer {
+            type Error = anyhow::Error;
+            async fn auth_publickey(
+                &mut self,
+                _: &str,
+                _: server::VerifiedPublicKey<'_>,
+            ) -> Result<server::Auth> {
+                Ok(server::Auth::Reject {
+                    proceed_with_methods: Some(MethodSet::from(&[MethodKind::Password][..])),
+                    partial_success: true,
+                })
+            }
+            async fn auth_password(&mut self, _: &str, password: &str) -> Result<server::Auth> {
+                self.password_calls.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(password, "secondary");
+                Ok(server::Auth::Accept)
+            }
+            async fn channel_open_session(
+                &mut self,
+                _: Channel<server::Msg>,
+                reply: server::ChannelOpenHandle,
+                _: &mut server::Session,
+            ) -> Result<()> {
+                reply.accept().await;
+                Ok(())
+            }
+            async fn exec_request(
+                &mut self,
+                id: ChannelId,
+                cmd: &[u8],
+                session: &mut server::Session,
+            ) -> Result<()> {
+                self.command = cmd.to_vec();
+                session.channel_success(id)?;
+                Ok(())
+            }
+            async fn data(
+                &mut self,
+                id: ChannelId,
+                data: &[u8],
+                session: &mut server::Session,
+            ) -> Result<()> {
+                session.data(id, data.to_vec())?;
+                Ok(())
+            }
+            async fn channel_eof(
+                &mut self,
+                id: ChannelId,
+                session: &mut server::Session,
+            ) -> Result<()> {
+                session.extended_data(id, 1, b"peer diagnostic\n".as_slice())?;
+                session.eof(id)?;
+                match self.command.as_slice() {
+                    b"ok" => session.exit_status_request(id, 0)?,
+                    b"fail" => session.exit_status_request(id, 9)?,
+                    b"signal" => {
+                        session.exit_status_request(id, 0)?;
+                        session.exit_signal_request(
+                            id,
+                            russh::Sig::TERM,
+                            false,
+                            "terminated",
+                            "en",
+                        )?;
+                    }
+                    b"timeout" => return Ok(()),
+                    _ => {}
+                }
+                session.close(id)?;
+                Ok(())
+            }
+        }
+        let path = std::env::temp_dir().join(format!("mica-exec-{}", uuid::Uuid::new_v4()));
+        let known_hosts = KnownHostsStore::new(&path);
+        let key =
+            keys::PrivateKey::random(&mut keys::key::safe_rng(), keys::Algorithm::Ed25519).unwrap();
+        known_hosts
+            .trust_openssh_key("test", 22, &key.public_key().to_openssh().unwrap())
+            .unwrap();
+        let pem = key.to_openssh(keys::ssh_key::LineEnding::LF).unwrap();
+        let server_config = server::Config {
+            keys: vec![key],
+            auth_rejection_time: Duration::ZERO,
+            ..Default::default()
+        };
+        let (client_stream, server_stream) = tokio::io::duplex(65536);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let peer = Peer {
+            password_calls: calls.clone(),
+            command: Vec::new(),
+        };
+        let server = tokio::spawn(async move {
+            server::run_stream(Arc::new(server_config), server_stream, peer)
+                .await?
+                .await
+        });
+        let handler = SshClientHandler {
+            host: "test".into(),
+            port: 22,
+            known_hosts,
+            event_tx: mpsc::unbounded_channel().0,
+        };
+        let mut handle = client::connect_stream(Arc::default(), client_stream, handler)
+            .await
+            .unwrap();
+        let auth = |pem: &str| ResolvedAuthMaterial::PrivateKeyInline {
+            private_key_pem: pem.into(),
+            passphrase: None,
+            fallback_password: Some("secondary".into()),
+        };
+        let mut cfg = ResolvedSshConfig {
+            host_id: None,
+            name: "test".into(),
+            host: "test".into(),
+            port: 22,
+            user: "user".into(),
+            auth: auth("bad key"),
+            proxy_hops: vec![],
+            default_remote_dir: String::new(),
+        };
+        assert!(authenticate_ssh(&mut handle, &cfg).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        cfg.auth = auth(&pem);
+        authenticate_ssh(&mut handle, &cfg).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let result = exec_ssh_command(&handle, "ok", Some("输入".as_bytes()), SSH_EXEC_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(result.stdout, "输入");
+        assert_eq!(result.stderr.trim(), "peer diagnostic");
+        for cmd in ["fail", "missing status", "signal", "timeout"] {
+            let limit = if cmd == "timeout" {
+                Duration::from_millis(300)
+            } else {
+                SSH_EXEC_TIMEOUT
+            };
+            let error = exec_ssh_command(&handle, cmd, None, limit)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("peer diagnostic"), "{cmd}: {error}");
+        }
+        handle
+            .disconnect(Disconnect::ByApplication, "done", "en")
+            .await
+            .unwrap();
+        drop(handle);
+        server.await.unwrap().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deploy_script_matches_key_fields_and_preserves_existing_modes() {
+        use std::fs;
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+        let home = std::env::temp_dir().join(format!("mica-deploy-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&home).unwrap();
+        let ssh = home.join(".ssh");
+        let auth = ssh.join("authorized_keys");
+        let input = deployment_input(&format!("{KEY} a 'quoted' $comment")).unwrap();
+        let deploy = || {
+            let command = format!("sh -eu -c {}", posix_sh_quote(INSTALL_PUBLIC_KEY));
+            let mut child = Command::new("sh")
+                .args(["-c", &command])
+                .env("HOME", &home)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        assert_eq!(deploy(), "INSTALLED\n");
+        assert_eq!(
+            fs::metadata(&ssh).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&auth).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(deploy(), "ALREADY_PRESENT\n");
+        assert_eq!(fs::read_to_string(&auth).unwrap(), input);
+        let restricted = format!(r#"  command="printf \\"quoted text\"",no-pty {KEY}"#) + "\r\n";
+        fs::write(&auth, &restricted).unwrap();
+        fs::set_permissions(&auth, fs::Permissions::from_mode(0o640)).unwrap();
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o750)).unwrap();
+        assert_eq!(deploy(), "ALREADY_PRESENT\n");
+        assert_eq!(fs::read_to_string(&auth).unwrap(), restricted);
+        let other = format!("# {KEY}\nssh-ed25519 other-blob {KEY}");
+        fs::write(&auth, &other).unwrap();
+        assert_eq!(deploy(), "INSTALLED\n");
+        assert_eq!(
+            fs::read_to_string(&auth).unwrap(),
+            format!("{other}\n{input}")
+        );
+        assert_eq!(
+            fs::metadata(&auth).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(
+            fs::metadata(&ssh).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+        fs::remove_dir_all(home).unwrap();
+    }
 }

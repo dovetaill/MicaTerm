@@ -7,7 +7,9 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::domain::credentials::{CredentialStore, host_secret_key, keychain_secret_key};
+use crate::domain::credentials::{
+    CredentialStore, SecretPayload, host_secret_key, keychain_secret_key,
+};
 use crate::domain::shortcuts::{DoubleClickAction, RightClickAction, ShortcutConfig};
 
 pub const BUNDLED_SARASA_FONT_FAMILY: &str = "Sarasa Term SC Nerd";
@@ -36,7 +38,7 @@ pub struct AppSettings {
     pub dark_theme: String,
     #[serde(default = "default_light_theme")]
     pub light_theme: String,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub tint_ui_with_theme: bool,
     pub font_family: String,
     pub font_size: f32,
@@ -85,12 +87,12 @@ impl Default for AppSettings {
             debug_logging: false,
             dark_theme: default_dark_theme(),
             light_theme: default_light_theme(),
-            tint_ui_with_theme: true,
+            tint_ui_with_theme: false,
             font_family: default_terminal_font_family(),
             font_size: default_terminal_font_size(),
             scrollback_lines: 5_000,
             follow_sftp_cwd: true,
-            show_left_sidebar: true,
+            show_left_sidebar: false,
             show_sftp_panel: false,
             command_blocks: true,
             semantic_highlighting: true,
@@ -250,10 +252,29 @@ impl Default for SshHostConfig {
 
 impl SshHostConfig {
     pub fn endpoint_label(&self) -> String {
+        self.effective_endpoint_label(&[])
+    }
+
+    pub fn effective_user(&self, keychain: &[KeychainEntry]) -> String {
+        let user = self.user.trim();
+        if !user.is_empty() {
+            return user.to_owned();
+        }
+        if let SshAuthConfig::Keychain { keychain_id } = &self.auth
+            && let Some(entry) = keychain.iter().find(|entry| &entry.id == keychain_id)
+            && !entry.username.trim().is_empty()
+        {
+            return entry.username.trim().to_owned();
+        }
+        "root".to_owned()
+    }
+
+    pub fn effective_endpoint_label(&self, keychain: &[KeychainEntry]) -> String {
+        let user = self.effective_user(keychain);
         if self.port == 22 {
-            format!("{}@{}", self.user, self.host)
+            format!("{user}@{}", self.host)
         } else {
-            format!("{}@{}:{}", self.user, self.host, self.port)
+            format!("{user}@{}:{}", self.host, self.port)
         }
     }
 }
@@ -435,6 +456,14 @@ impl HostTree {
     }
 
     pub fn flatten_visible(&self, query: &str) -> Vec<FlatHostRow> {
+        self.flatten_visible_with_keychain(query, &[])
+    }
+
+    pub fn flatten_visible_with_keychain(
+        &self,
+        query: &str,
+        keychain: &[KeychainEntry],
+    ) -> Vec<FlatHostRow> {
         let trimmed = query.trim().to_lowercase();
         if !trimmed.is_empty() {
             return self
@@ -444,14 +473,18 @@ impl HostTree {
                     let cfg = node.as_host()?;
                     let hay = format!(
                         "{} {} {} {} {}",
-                        node.name, cfg.host, cfg.user, cfg.environment_tag, cfg.remark
+                        node.name,
+                        cfg.host,
+                        cfg.effective_user(keychain),
+                        cfg.environment_tag,
+                        cfg.remark
                     )
                     .to_lowercase();
                     if hay.contains(&trimmed) {
                         Some(FlatHostRow {
                             id: node.id.clone(),
                             name: node.name.clone(),
-                            subtitle: cfg.endpoint_label(),
+                            subtitle: cfg.effective_endpoint_label(keychain),
                             env_badge: cfg.environment_tag.clone(),
                             depth: 0,
                             is_folder: false,
@@ -466,11 +499,48 @@ impl HostTree {
         }
 
         let mut out = Vec::new();
-        self.collect_children(None, 0, &mut out);
+        self.collect_children(None, 0, keychain, &mut out);
         out
     }
 
-    fn collect_children(&self, parent_id: Option<&str>, depth: usize, out: &mut Vec<FlatHostRow>) {
+    pub fn rename_node(&mut self, id: &str, new_name: impl Into<String>) -> bool {
+        let Some(node) = self.get_mut(id) else {
+            return false;
+        };
+        node.name = new_name.into();
+        true
+    }
+
+    pub fn expand_host_ids(&self, selected_ids: &[String]) -> Vec<String> {
+        let selected: HashSet<_> = selected_ids.iter().map(String::as_str).collect();
+        let mut hosts = Vec::new();
+        let mut stack: Vec<_> = self
+            .sorted_children(None)
+            .into_iter()
+            .rev()
+            .map(|n| (n, false))
+            .collect();
+        while let Some((node, inherited)) = stack.pop() {
+            let include = inherited || selected.contains(node.id.as_str());
+            if node.is_folder() {
+                stack.extend(
+                    self.sorted_children(Some(&node.id))
+                        .into_iter()
+                        .rev()
+                        .map(|n| (n, include)),
+                );
+            } else if include {
+                hosts.push(node.id.clone());
+            }
+        }
+        hosts
+    }
+
+    pub fn children_of(&self, parent_id: Option<&str>) -> Vec<&HostNode> {
+        self.sorted_children(parent_id)
+    }
+
+    fn sorted_children(&self, parent_id: Option<&str>) -> Vec<&HostNode> {
         let mut children: Vec<&HostNode> = self
             .nodes
             .iter()
@@ -483,7 +553,17 @@ impl HostTree {
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
 
-        for node in children {
+        children
+    }
+
+    fn collect_children(
+        &self,
+        parent_id: Option<&str>,
+        depth: usize,
+        keychain: &[KeychainEntry],
+        out: &mut Vec<FlatHostRow>,
+    ) {
+        for node in self.sorted_children(parent_id) {
             match &node.kind {
                 HostNodeKind::Folder(folder) => {
                     let child_count = self
@@ -502,14 +582,14 @@ impl HostTree {
                         child_count,
                     });
                     if folder.expanded {
-                        self.collect_children(Some(&node.id), depth + 1, out);
+                        self.collect_children(Some(&node.id), depth + 1, keychain, out);
                     }
                 }
                 HostNodeKind::Host(cfg) => {
                     out.push(FlatHostRow {
                         id: node.id.clone(),
                         name: node.name.clone(),
-                        subtitle: cfg.endpoint_label(),
+                        subtitle: cfg.effective_endpoint_label(keychain),
                         env_badge: cfg.environment_tag.clone(),
                         depth,
                         is_folder: false,
@@ -531,8 +611,8 @@ pub enum KeychainKind {
 impl KeychainKind {
     pub fn label(self) -> &'static str {
         match self {
-            Self::PasswordIdentity => "账号密码",
-            Self::SshKey => "SSH 私钥",
+            Self::PasswordIdentity => "登录身份",
+            Self::SshKey => "SSH 密钥",
         }
     }
 }
@@ -544,6 +624,16 @@ pub struct KeychainEntry {
     pub kind: KeychainKind,
     pub username: String,
     pub remark: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub algorithm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key_openssh: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_unix: Option<u64>,
 }
 
 impl KeychainEntry {
@@ -559,6 +649,11 @@ impl KeychainEntry {
             kind,
             username: username.into(),
             remark: remark.into(),
+            key_id: None,
+            algorithm: None,
+            public_key_openssh: None,
+            fingerprint_sha256: None,
+            created_at_unix: None,
         }
     }
 }
@@ -617,7 +712,27 @@ pub enum ResolvedAuthMaterial {
     PrivateKeyInline {
         private_key_pem: String,
         passphrase: Option<String>,
+        fallback_password: Option<String>,
     },
+}
+
+impl ResolvedAuthMaterial {
+    fn inline_key(
+        name: &str,
+        secrets: &SecretPayload,
+        fallback_password: Option<String>,
+    ) -> Result<Self> {
+        let pem = secrets
+            .private_key_pem
+            .as_ref()
+            .filter(|pem| !pem.trim().is_empty())
+            .with_context(|| format!("`{name}` 缺少私钥内容"))?;
+        Ok(Self::PrivateKeyInline {
+            private_key_pem: pem.clone(),
+            passphrase: secrets.passphrase.clone().filter(|s| !s.is_empty()),
+            fallback_password,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -669,7 +784,6 @@ impl ResolvedSshConfig {
             .get_payload(&host_secret_key(host_id))?
             .unwrap_or_default();
 
-        let mut effective_user = cfg.user.trim().to_string();
         let auth = match &cfg.auth {
             SshAuthConfig::Password => {
                 let pwd = host_secrets
@@ -690,54 +804,41 @@ impl ResolvedSshConfig {
                 }
             }
             SshAuthConfig::PrivateKeyInline => {
-                let pem = host_secrets
-                    .private_key_pem
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .with_context(|| format!("主机 `{}` 缺少内联私钥内容", node.name))?;
-                ResolvedAuthMaterial::PrivateKeyInline {
-                    private_key_pem: pem,
-                    passphrase: host_secrets.passphrase.clone().filter(|s| !s.is_empty()),
-                }
+                ResolvedAuthMaterial::inline_key(&node.name, &host_secrets, None)?
             }
             SshAuthConfig::Keychain { keychain_id } => {
                 let entry = keychain
                     .iter()
                     .find(|k| &k.id == keychain_id)
                     .with_context(|| format!("主机 `{}` 引用的密钥库凭据不存在", node.name))?;
-                if effective_user.is_empty() && !entry.username.trim().is_empty() {
-                    effective_user = entry.username.trim().to_string();
-                }
                 let kc_secrets = credentials
                     .get_payload(&keychain_secret_key(&entry.id))?
                     .unwrap_or_default();
                 match entry.kind {
                     KeychainKind::PasswordIdentity => {
-                        let pwd = kc_secrets
-                            .password
-                            .clone()
-                            .filter(|s| !s.is_empty())
-                            .with_context(|| format!("密钥库凭据 `{}` 缺少密码", entry.name))?;
-                        ResolvedAuthMaterial::Password(pwd)
+                        let password = kc_secrets.password.clone().filter(|s| !s.is_empty());
+                        if let Some(kid) = &entry.key_id {
+                            let key = keychain.iter().find(|key| &key.id == kid)
+                                .with_context(|| format!("身份 `{}` 关联的 SSH 密钥 `{kid}` 不存在", entry.name))?;
+                            if key.kind != KeychainKind::SshKey {
+                                bail!("身份 `{}` 关联的 `{kid}` 不是 SSH 密钥", entry.name);
+                            }
+                            let secrets = credentials
+                                .get_payload(&keychain_secret_key(kid))?
+                                .with_context(|| format!("密钥库 `{}` 缺少私钥内容", key.name))?;
+                            ResolvedAuthMaterial::inline_key(&key.name, &secrets, password)?
+                        } else {
+                            ResolvedAuthMaterial::Password(password.with_context(|| {
+                                format!("密钥库凭据 `{}` 缺少密码", entry.name)
+                            })?)
+                        }
                     }
                     KeychainKind::SshKey => {
-                        let pem = kc_secrets
-                            .private_key_pem
-                            .clone()
-                            .filter(|s| !s.trim().is_empty())
-                            .with_context(|| format!("密钥库 `{}` 缺少私钥内容", entry.name))?;
-                        ResolvedAuthMaterial::PrivateKeyInline {
-                            private_key_pem: pem,
-                            passphrase: kc_secrets.passphrase.clone().filter(|s| !s.is_empty()),
-                        }
+                        ResolvedAuthMaterial::inline_key(&entry.name, &kc_secrets, None)?
                     }
                 }
             }
         };
-
-        if effective_user.is_empty() {
-            effective_user = "root".to_string();
-        }
 
         let mut proxy_hops = Vec::new();
         match &cfg.proxy {
@@ -796,7 +897,7 @@ impl ResolvedSshConfig {
             name: node.name.clone(),
             host: cfg.host.trim().to_string(),
             port: cfg.port,
-            user: effective_user,
+            user: cfg.effective_user(keychain),
             auth,
             proxy_hops,
             default_remote_dir: cfg.default_remote_dir.trim().to_string(),
@@ -915,5 +1016,133 @@ mod tests {
         let expanded = expand_tilde_path("~/.ssh/id_ed25519");
         assert!(!expanded.starts_with("~/"));
         assert!(expanded.ends_with(".ssh/id_ed25519"));
+    }
+
+    #[test]
+    fn legacy_keychain_and_settings_keep_explicit_preferences() {
+        let old = serde_json::json!({"id":"old","name":"entry","kind":"PasswordIdentity","username":"deploy","remark":""});
+        let entry: KeychainEntry = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&entry).unwrap(), old);
+        let mut settings = serde_json::json!({
+            "dark_mode":true, "font_family":"Menlo", "font_size":14, "scrollback_lines":5000,
+            "follow_sftp_cwd":true, "show_left_sidebar":true, "show_sftp_panel":false
+        });
+        let legacy: AppSettings = serde_json::from_value(settings.clone()).unwrap();
+        assert!(legacy.show_left_sidebar);
+        assert!(!legacy.tint_ui_with_theme && !AppSettings::default().show_left_sidebar);
+        settings["tint_ui_with_theme"] = true.into();
+        assert!(
+            serde_json::from_value::<AppSettings>(settings)
+                .unwrap()
+                .tint_ui_with_theme
+        );
+    }
+
+    #[test]
+    fn identity_resolves_linked_key_optional_password_and_effective_user() {
+        let store = MemoryCredentialStore::default();
+        let key = KeychainEntry::new("shared key", KeychainKind::SshKey, "unused", "");
+        let mut identity =
+            KeychainEntry::new("identity", KeychainKind::PasswordIdentity, "  ops  ", "");
+        identity.key_id = Some(key.id.clone());
+        let mut secrets = SecretPayload::default();
+        secrets.private_key_pem = Some("key material".into());
+        secrets.passphrase = Some("passphrase".into());
+        store
+            .put_payload(&keychain_secret_key(&key.id), &secrets)
+            .unwrap();
+        let entries = [identity.clone(), key];
+        let mut cfg = SshHostConfig {
+            host: "example".into(),
+            user: " ".into(),
+            port: 2200,
+            auth: SshAuthConfig::Keychain {
+                keychain_id: identity.id.clone(),
+            },
+            ..Default::default()
+        };
+        let host = HostNode::new_host("node", None, cfg.clone());
+        let host_id = host.id.clone();
+        let mut tree = HostTree { nodes: vec![host] };
+        assert_eq!(cfg.endpoint_label(), "root@example:2200");
+        assert_eq!(cfg.effective_endpoint_label(&entries), "ops@example:2200");
+        for query in ["", "ops"] {
+            assert_eq!(
+                tree.flatten_visible_with_keychain(query, &entries)[0].subtitle,
+                "ops@example:2200"
+            );
+        }
+        for password in [None, Some("secondary")] {
+            if let Some(value) = password {
+                let mut identity_secret = SecretPayload::default();
+                identity_secret.password = Some(value.into());
+                store
+                    .put_payload(&keychain_secret_key(&identity.id), &identity_secret)
+                    .unwrap();
+                cfg.user = "  explicit ".into();
+                tree.nodes[0].kind = HostNodeKind::Host(Box::new(cfg.clone()));
+            }
+            let resolved =
+                ResolvedSshConfig::resolve_from_tree(&host_id, &tree, &entries, &store).unwrap();
+            assert_eq!(
+                resolved.user,
+                if password.is_some() {
+                    "explicit"
+                } else {
+                    "ops"
+                }
+            );
+            assert!(
+                matches!(resolved.auth, ResolvedAuthMaterial::PrivateKeyInline { private_key_pem, passphrase, fallback_password }
+                if private_key_pem == "key material" && passphrase.as_deref() == Some("passphrase") && fallback_password.as_deref() == password)
+            );
+        }
+        assert!(
+            ResolvedSshConfig::resolve_from_tree(&host_id, &tree, &[identity.clone()], &store)
+                .unwrap_err()
+                .to_string()
+                .contains("不存在")
+        );
+        identity.key_id = Some(identity.id.clone());
+        assert!(
+            ResolvedSshConfig::resolve_from_tree(&host_id, &tree, &[identity], &store)
+                .unwrap_err()
+                .to_string()
+                .contains("不是 SSH 密钥")
+        );
+    }
+
+    #[test]
+    fn selected_collapsed_folders_expand_once_in_tree_order() {
+        let folder = HostNode::new_folder("z-folder", None);
+        let sub = HostNode::new_folder("sub", Some(folder.id.clone()));
+        let deep = HostNode::new_host("z", Some(sub.id.clone()), SshHostConfig::default());
+        let child = HostNode::new_host("a", Some(folder.id.clone()), SshHostConfig::default());
+        let root = HostNode::new_host("0", None, SshHostConfig::default());
+        let mut tree = HostTree {
+            nodes: vec![
+                child.clone(),
+                root.clone(),
+                deep.clone(),
+                sub.clone(),
+                folder.clone(),
+            ],
+        };
+        assert!(tree.toggle_folder_expanded(&folder.id));
+        assert!(tree.toggle_folder_expanded(&sub.id));
+        assert!(tree.rename_node(&child.id, "renamed"));
+        assert_eq!(tree.get(&child.id).unwrap().name, "renamed");
+        assert!(!tree.rename_node("missing", "unused"));
+        assert_eq!(
+            tree.expand_host_ids(&[
+                root.id.clone(),
+                sub.id,
+                child.id.clone(),
+                folder.id,
+                deep.id.clone(),
+                child.id.clone()
+            ]),
+            vec![deep.id, child.id, root.id]
+        );
     }
 }

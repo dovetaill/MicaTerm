@@ -98,6 +98,7 @@ shortcut_actions! {
         SplitVertical => ("向下垂直分屏", "ctrl-shift-e", "cmd-shift-d"),
     }
     Navigation {
+        OpenCommandPalette => ("打开命令与主机面板", "ctrl-shift-p", "cmd-shift-p"),
         NextTab => ("切换到下一个标签页", "ctrl-tab", "ctrl-tab"),
         PrevTab => ("切换到上一个标签页", "ctrl-shift-tab", "ctrl-shift-tab"),
         SelectTab1 => ("切换到第 1 个标签页", "alt-1", "cmd-1", 0),
@@ -320,7 +321,7 @@ mod tests {
     fn every_default_is_unique_and_matches_its_scope() {
         let config = ShortcutConfig::default();
         let mut seen = HashSet::new();
-        assert_eq!(ShortcutAction::ALL.len(), 29);
+        assert_eq!(ShortcutAction::ALL.len(), 30);
         for &action in ShortcutAction::ALL {
             let chord = config.get(action).unwrap();
             assert!(seen.insert(chord.clone()), "重复的默认快捷键 {action:?}");

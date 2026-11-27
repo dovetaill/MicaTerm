@@ -1,6 +1,9 @@
-//! macOS Finder / Termius style Source List Sidebar:
-//! Recessed `NSSegmentedControl` (`主机 / 片段 / 密钥`), Spotlight search input,
-//! dedicated collapse button, and asset rows with line icons.
+//! Denoised, optional macOS Sequoia / Rex-aligned compact left sidebar (`Cmd+B` / `Ctrl+Shift+B`).
+//!
+//! Default workspace starts clean and sidebar-free (`VaultView` + Command Palette + Toolbar Popovers).
+//! When toggled open by users who want a pinned compact list alongside terminals, this sidebar uses
+//! quiet monochrome iconography, no permanent trailing `Play` clutter, and shares batch/broadcast
+//! capabilities with `VaultView`.
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
@@ -19,9 +22,8 @@ use gpui_kit::{
 };
 
 use crate::domain::{FlatHostRow, KeychainEntry, KeychainKind, SnippetItem};
-use crate::ui::theme::{
-    macos_env_badge_colors, macos_segmented_track, macos_squircle_badge,
-};
+use crate::ui::theme::{macos_env_badge_colors, macos_segmented_track, macos_squircle_badge};
+use crate::ui::vault_view::SnippetTargetScope;
 use crate::ui::workspace::MicaWorkspace;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -41,9 +43,13 @@ pub struct LeftSidebar {
     snippets: Vec<SnippetItem>,
     keychain: Vec<KeychainEntry>,
     selected_id: Option<String>,
+    has_active_session: bool,
+    active_tab_ssh_count: usize,
+    all_connected_ssh_count: usize,
 }
 
 impl LeftSidebar {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         workspace: Entity<MicaWorkspace>,
         section: SidebarSection,
@@ -52,6 +58,9 @@ impl LeftSidebar {
         snippets: Vec<SnippetItem>,
         keychain: Vec<KeychainEntry>,
         selected_id: Option<String>,
+        has_active_session: bool,
+        active_tab_ssh_count: usize,
+        all_connected_ssh_count: usize,
     ) -> Self {
         Self {
             workspace,
@@ -61,6 +70,9 @@ impl LeftSidebar {
             snippets,
             keychain,
             selected_id,
+            has_active_session,
+            active_tab_ssh_count,
+            all_connected_ssh_count,
         }
     }
 }
@@ -84,7 +96,7 @@ fn render_segment_pill(
         .items_center()
         .justify_center()
         .bg(if active {
-            cx.theme().tab_active
+            cx.theme().popover
         } else {
             cx.theme().transparent
         })
@@ -107,7 +119,7 @@ fn render_segment_pill(
                     FontWeight::MEDIUM
                 })
                 .text_color(if active {
-                    cx.theme().tab_active_foreground
+                    cx.theme().foreground
                 } else {
                     cx.theme().muted_foreground
                 })
@@ -126,6 +138,7 @@ fn render_sidebar_header(
     let ws_create_folder = workspace.clone();
     let ws_create_snippet = workspace.clone();
     let ws_create_key = workspace.clone();
+    let ws_gen_key = workspace.clone();
 
     let create_control = match section {
         SidebarSection::Hosts => Button::new("sidebar-create-host-menu")
@@ -139,14 +152,14 @@ fn render_sidebar_header(
                 let w1 = ws_create_host.clone();
                 let w2 = ws_create_folder.clone();
                 menu.item(
-                    PopupMenuItem::new("新建 SSH 主机")
+                    PopupMenuItem::new("新建 SSH 主机…")
                         .icon(LucideIcon::Server)
                         .on_click(move |_, window, cx| {
                             w1.update(cx, |ws, cx| ws.open_host_dialog(None, None, window, cx));
                         }),
                 )
                 .item(
-                    PopupMenuItem::new("新建分组文件夹")
+                    PopupMenuItem::new("新建分组文件夹…")
                         .icon(LucideIcon::FolderPlus)
                         .on_click(move |_, window, cx| {
                             w2.update(cx, |ws, cx| ws.open_folder_dialog(None, window, cx));
@@ -171,9 +184,24 @@ fn render_sidebar_header(
             .xsmall()
             .compact()
             .icon(LucideIcon::Plus)
-            .tooltip("新建密钥或身份凭据")
-            .on_click(move |_, window, cx| {
-                ws_create_key.update(cx, |ws, cx| ws.open_keychain_dialog(None, window, cx));
+            .tooltip("新建身份或生成 SSH 密钥")
+            .dropdown_menu(move |menu, _, _| {
+                let w_kc = ws_create_key.clone();
+                let w_gen = ws_gen_key.clone();
+                menu.item(
+                    PopupMenuItem::new("新建身份 / 导入密钥…")
+                        .icon(LucideIcon::User)
+                        .on_click(move |_, window, cx| {
+                            w_kc.update(cx, |ws, cx| ws.open_keychain_dialog(None, window, cx));
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("生成 SSH 密钥对…")
+                        .icon(LucideIcon::Sparkles)
+                        .on_click(move |_, window, cx| {
+                            w_gen.update(cx, |ws, cx| ws.open_generate_ssh_key_dialog(window, cx));
+                        }),
+                )
             })
             .into_any_element(),
     };
@@ -207,7 +235,7 @@ fn render_sidebar_header(
                 ))
                 .child(render_segment_pill(
                     "seg-keys",
-                    "密钥",
+                    "凭据",
                     section == SidebarSection::Keys,
                     SidebarSection::Keys,
                     workspace,
@@ -222,13 +250,17 @@ impl RenderOnce for LeftSidebar {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let header = render_sidebar_header(self.workspace.clone(), self.section, cx);
         let body = match self.section {
-            SidebarSection::Hosts => render_hosts_list(
+            SidebarSection::Hosts => {
+                render_hosts_list(self.workspace, self.host_rows, self.selected_id, cx)
+            }
+            SidebarSection::Snippets => render_snippets_list(
                 self.workspace,
-                self.host_rows,
-                self.selected_id,
+                self.snippets,
+                self.has_active_session,
+                self.active_tab_ssh_count,
+                self.all_connected_ssh_count,
                 cx,
             ),
-            SidebarSection::Snippets => render_snippets_list(self.workspace, self.snippets, cx),
             SidebarSection::Keys => render_keys_list(self.workspace, self.keychain, cx),
         };
 
@@ -278,25 +310,10 @@ fn render_host_row(
 
     let ws_click = workspace.clone();
     let id_click = id.clone();
-
-    let ws_ctx_connect = workspace.clone();
-    let ws_ctx_split = workspace.clone();
-    let ws_ctx_split_v = workspace.clone();
-    let ws_ctx_add_child = workspace.clone();
-    let ws_ctx_edit = workspace.clone();
-    let ws_ctx_clone = workspace.clone();
-    let ws_ctx_del = workspace.clone();
-
-    let id_ctx1 = id.clone();
-    let id_ctx2 = id.clone();
-    let id_ctx2v = id.clone();
-    let id_ctx3 = id.clone();
-    let id_ctx4 = id.clone();
-    let id_ctx5 = id.clone();
-    let id_ctx6 = id.clone();
+    let ws_ctx = workspace;
+    let id_ctx = id.clone();
 
     let leading_visual = if is_folder {
-        let folder_tint = cx.theme().cyan;
         h_flex()
             .gap_1()
             .items_center()
@@ -316,13 +333,13 @@ fn render_host_row(
                     LucideIcon::Folder
                 })
                 .small()
-                .text_color(folder_tint),
+                .text_color(cx.theme().muted_foreground),
             )
             .into_any_element()
     } else {
         Icon::new(LucideIcon::Server)
-            .size(px(16.0))
-            .text_color(cx.theme().sidebar_foreground)
+            .size(px(14.5))
+            .text_color(cx.theme().muted_foreground)
             .into_any_element()
     };
 
@@ -345,8 +362,7 @@ fn render_host_row(
         .py_1p5()
         .gap_2()
         .items_center()
-        .justify_between()
-        .rounded(px(7.0))
+        .rounded(px(6.5))
         .cursor_pointer()
         .bg(if is_selected {
             cx.theme().list_active
@@ -374,42 +390,88 @@ fn render_host_row(
         })
         .context_menu(move |menu, _, _| {
             if is_folder {
-                let w_add = ws_ctx_add_child.clone();
-                let fid = id_ctx3.clone();
-                let w_del = ws_ctx_del.clone();
-                let fid_del = id_ctx6.clone();
+                let w_tabs = ws_ctx.clone();
+                let fid_tabs = id_ctx.clone();
+                let w_grid = ws_ctx.clone();
+                let fid_grid = id_ctx.clone();
+                let w_add = ws_ctx.clone();
+                let fid_add = id_ctx.clone();
+                let w_ren = ws_ctx.clone();
+                let fid_ren = id_ctx.clone();
+                let w_del = ws_ctx.clone();
+                let fid_del = id_ctx.clone();
                 menu.item(
-                    PopupMenuItem::new("在此文件夹新建主机")
-                        .icon(LucideIcon::Plus)
+                    PopupMenuItem::new("在多个新标签中打开整组")
+                        .icon(LucideIcon::Layers)
                         .on_click(move |_, window, cx| {
-                            w_add.update(cx, |ws, cx| {
-                                ws.open_host_dialog(None, Some(fid.clone()), window, cx)
+                            w_tabs.update(cx, |ws, cx| {
+                                let expanded = ws
+                                    .hosts
+                                    .expand_host_ids(std::slice::from_ref(&fid_tabs));
+                                ws.connect_hosts_in_tabs(&expanded, window, cx);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("在分屏网格中打开整组")
+                        .icon(LucideIcon::LayoutGrid)
+                        .on_click(move |_, window, cx| {
+                            w_grid.update(cx, |ws, cx| {
+                                let expanded = ws
+                                    .hosts
+                                    .expand_host_ids(std::slice::from_ref(&fid_grid));
+                                ws.connect_hosts_in_grid(&expanded, window, cx);
                             });
                         }),
                 )
                 .separator()
-                .item(PopupMenuItem::new("删除文件夹").on_click(move |_, window, cx| {
-                    w_del.update(cx, |ws, cx| {
-                        ws.confirm_delete_host_node(&fid_del, window, cx)
-                    });
-                }))
+                .item(
+                    PopupMenuItem::new("在此分组新建主机…")
+                        .icon(LucideIcon::Plus)
+                        .on_click(move |_, window, cx| {
+                            w_add.update(cx, |ws, cx| {
+                                ws.open_host_dialog(None, Some(fid_add.clone()), window, cx)
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("重命名分组…")
+                        .icon(LucideIcon::Pencil)
+                        .on_click(move |_, window, cx| {
+                            w_ren.update(cx, |ws, cx| {
+                                ws.open_rename_folder_dialog(&fid_ren, window, cx)
+                            });
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new("删除分组…")
+                        .icon(LucideIcon::Trash)
+                        .on_click(move |_, window, cx| {
+                            w_del.update(cx, |ws, cx| {
+                                ws.confirm_delete_host_node(&fid_del, window, cx)
+                            });
+                        }),
+                )
             } else {
-                let w_conn = ws_ctx_connect.clone();
-                let hid1 = id_ctx1.clone();
-                let w_split = ws_ctx_split.clone();
-                let hid2 = id_ctx2.clone();
-                let w_split_v = ws_ctx_split_v.clone();
-                let hid2v = id_ctx2v.clone();
-                let w_edit = ws_ctx_edit.clone();
-                let hid4 = id_ctx4.clone();
-                let w_clone = ws_ctx_clone.clone();
-                let hid5 = id_ctx5.clone();
-                let w_del = ws_ctx_del.clone();
-                let hid6 = id_ctx6.clone();
+                let w_conn = ws_ctx.clone();
+                let hid1 = id_ctx.clone();
+                let w_split = ws_ctx.clone();
+                let hid2 = id_ctx.clone();
+                let w_split_v = ws_ctx.clone();
+                let hid2v = id_ctx.clone();
+                let w_dep = ws_ctx.clone();
+                let hid_dep = id_ctx.clone();
+                let w_edit = ws_ctx.clone();
+                let hid4 = id_ctx.clone();
+                let w_clone = ws_ctx.clone();
+                let hid5 = id_ctx.clone();
+                let w_del = ws_ctx.clone();
+                let hid6 = id_ctx.clone();
 
                 menu.item(
-                    PopupMenuItem::new("打开 SSH 连接")
-                        .icon(LucideIcon::Play)
+                    PopupMenuItem::new("在新标签中连接")
+                        .icon(LucideIcon::Terminal)
                         .on_click(move |_, window, cx| {
                             w_conn.update(cx, |ws, cx| {
                                 ws.connect_host_in_new_tab(&hid1, window, cx)
@@ -436,7 +498,21 @@ fn render_host_row(
                 )
                 .separator()
                 .item(
-                    PopupMenuItem::new("编辑主机")
+                    PopupMenuItem::new("部署 SSH 公钥到此主机…")
+                        .icon(LucideIcon::KeyRound)
+                        .on_click(move |_, window, cx| {
+                            w_dep.update(cx, |ws, cx| {
+                                ws.open_deploy_public_key_dialog(
+                                    None,
+                                    vec![hid_dep.clone()],
+                                    window,
+                                    cx,
+                                )
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("编辑主机…")
                         .icon(LucideIcon::Pencil)
                         .on_click(move |_, window, cx| {
                             w_edit.update(cx, |ws, cx| {
@@ -452,66 +528,49 @@ fn render_host_row(
                         }),
                 )
                 .separator()
-                .item(PopupMenuItem::new("删除主机").on_click(move |_, window, cx| {
-                    w_del.update(cx, |ws, cx| {
-                        ws.confirm_delete_host_node(&hid6, window, cx)
-                    });
-                }))
+                .item(
+                    PopupMenuItem::new("删除主机…")
+                        .icon(LucideIcon::Trash)
+                        .on_click(move |_, window, cx| {
+                            w_del.update(cx, |ws, cx| {
+                                ws.confirm_delete_host_node(&hid6, window, cx)
+                            });
+                        }),
+                )
             }
         })
+        .child(leading_visual)
         .child(
-            h_flex()
+            v_flex()
                 .flex_1()
                 .min_w_0()
-                .gap_2()
-                .items_center()
-                .child(leading_visual)
                 .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
                         .child(
-                            h_flex()
-                                .gap_1p5()
-                                .items_center()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_sm()
-                                        .font_weight(if is_folder {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(cx.theme().foreground)
-                                        .child(row.name),
-                                )
-                                .children(env_pill),
-                        )
-                        .children((!row.subtitle.is_empty()).then(|| {
                             div()
                                 .truncate()
                                 .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(row.subtitle)
-                        })),
-                ),
+                                .font_weight(if is_folder {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(cx.theme().foreground)
+                                .child(row.name),
+                        )
+                        .children(env_pill),
+                )
+                .children((!row.subtitle.is_empty()).then(|| {
+                    div()
+                        .truncate()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(row.subtitle)
+                })),
         )
-        .children((!is_folder).then(|| {
-            let ws_play = workspace;
-            let hid = id.clone();
-            Button::new(SharedString::from(format!("connect-btn-{id}")))
-                .tab_stop(false)
-                .ghost()
-                .xsmall()
-                .compact()
-                .icon(LucideIcon::Play)
-                .tooltip("双击或点击立即连接")
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    ws_play.update(cx, |ws, cx| ws.connect_host_in_new_tab(&hid, window, cx));
-                })
-        }))
         .into_any_element()
 }
 
@@ -532,8 +591,8 @@ fn render_hosts_list(
             .child(macos_squircle_badge(
                 LucideIcon::Server,
                 cx.theme().muted_foreground,
-                36.0,
-                9.0,
+                34.0,
+                8.5,
             ))
             .child(
                 div()
@@ -546,6 +605,7 @@ fn render_hosts_list(
                     .tab_stop(false)
                     .secondary()
                     .xsmall()
+                    .border_1()
                     .icon(LucideIcon::Plus)
                     .label("新建 SSH 主机")
                     .on_click(move |_, window, cx| {
@@ -570,57 +630,125 @@ fn render_hosts_list(
 fn render_snippet_row(
     workspace: Entity<MicaWorkspace>,
     snip: SnippetItem,
+    has_active_session: bool,
+    active_tab_ssh_count: usize,
+    all_connected_ssh_count: usize,
     cx: &App,
 ) -> AnyElement {
     let sid = snip.id.clone();
-    let cmd_preview = snip.command.clone();
+    let cmd_preview = snip
+        .command
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string();
     let cmd_copy = snip.command.clone();
-    let ws_run = workspace.clone();
-    let ws_ctx_run = workspace.clone();
-    let ws_ctx_edit = workspace.clone();
-    let ws_ctx_del = workspace;
-    let sid1 = sid.clone();
-    let sid2 = sid.clone();
-    let sid3 = sid.clone();
-    let sid4 = sid.clone();
-
-    let purple = cx.theme().magenta;
+    let ws_dbl = workspace.clone();
+    let ws_ctx = workspace;
+    let sid_dbl = sid.clone();
+    let sid_ctx = sid.clone();
 
     h_flex()
         .id(SharedString::from(format!("snippet-row-{sid}")))
-        .px_2()
+        .px_2p5()
         .py_1p5()
         .gap_2()
         .items_center()
-        .justify_between()
-        .rounded(px(7.0))
+        .rounded(px(6.5))
         .cursor_pointer()
         .hover(|s| s.bg(cx.theme().list_hover))
-        .on_click({
-            let ws_dbl = ws_run.clone();
-            let sid_dbl = sid.clone();
-            move |ev, window, cx| {
-                if ev.click_count() >= 2 {
-                    ws_dbl.update(cx, |ws, cx| ws.run_snippet(&sid_dbl, window, cx));
-                }
+        .on_click(move |ev, window, cx| {
+            if ev.click_count() >= 2 {
+                ws_dbl.update(cx, |ws, cx| {
+                    ws.run_snippet_to_scope(
+                        &sid_dbl,
+                        SnippetTargetScope::ActivePane,
+                        window,
+                        cx,
+                    )
+                });
             }
         })
         .context_menu(move |menu, _, _| {
-            let w_run = ws_ctx_run.clone();
-            let id_run = sid2.clone();
-            let w_edit = ws_ctx_edit.clone();
-            let id_edit = sid3.clone();
-            let w_del = ws_ctx_del.clone();
-            let id_del = sid4.clone();
+            let w1 = ws_ctx.clone();
+            let id1 = sid_ctx.clone();
+            let w2 = ws_ctx.clone();
+            let id2 = sid_ctx.clone();
+            let w3 = ws_ctx.clone();
+            let id3 = sid_ctx.clone();
+            let w4 = ws_ctx.clone();
+            let id4 = sid_ctx.clone();
+            let w_edit = ws_ctx.clone();
+            let id_edit = sid_ctx.clone();
+            let w_del = ws_ctx.clone();
+            let id_del = sid_ctx.clone();
             let c_copy = cmd_copy.clone();
 
             menu.item(
-                PopupMenuItem::new("发送到当前终端")
-                    .icon(LucideIcon::Play)
+                PopupMenuItem::new("发送到当前面板")
+                    .icon(LucideIcon::Send)
+                    .disabled(!has_active_session)
                     .on_click(move |_, window, cx| {
-                        w_run.update(cx, |ws, cx| ws.run_snippet(&id_run, window, cx));
+                        w1.update(cx, |ws, cx| {
+                            ws.run_snippet_to_scope(
+                                &id1,
+                                SnippetTargetScope::ActivePane,
+                                window,
+                                cx,
+                            )
+                        });
                     }),
             )
+            .item(
+                PopupMenuItem::new(format!(
+                    "发送到本标签 SSH 分屏 ({active_tab_ssh_count})"
+                ))
+                .icon(LucideIcon::Columns2)
+                .disabled(active_tab_ssh_count == 0)
+                .on_click(move |_, window, cx| {
+                    w2.update(cx, |ws, cx| {
+                        ws.run_snippet_to_scope(
+                            &id2,
+                            SnippetTargetScope::ActiveTabSshPanes,
+                            window,
+                            cx,
+                        )
+                    });
+                }),
+            )
+            .item(
+                PopupMenuItem::new(format!(
+                    "广播到全部已连接 SSH ({all_connected_ssh_count} 台)"
+                ))
+                .icon(LucideIcon::Radio)
+                .disabled(all_connected_ssh_count == 0)
+                .on_click(move |_, window, cx| {
+                    w3.update(cx, |ws, cx| {
+                        ws.run_snippet_to_scope(
+                            &id3,
+                            SnippetTargetScope::AllConnectedSsh,
+                            window,
+                            cx,
+                        )
+                    });
+                }),
+            )
+            .item(
+                PopupMenuItem::new("选择目标会话发送…")
+                    .icon(LucideIcon::Check)
+                    .disabled(all_connected_ssh_count == 0 && !has_active_session)
+                    .on_click(move |_, window, cx| {
+                        w4.update(cx, |ws, cx| {
+                            ws.run_snippet_to_scope(
+                                &id4,
+                                SnippetTargetScope::ChooseSessions,
+                                window,
+                                cx,
+                            )
+                        });
+                    }),
+            )
+            .separator()
             .item(
                 PopupMenuItem::new("复制命令")
                     .icon(LucideIcon::Copy)
@@ -628,9 +756,8 @@ fn render_snippet_row(
                         cx.write_to_clipboard(ClipboardItem::new_string(c_copy.clone()));
                     }),
             )
-            .separator()
             .item(
-                PopupMenuItem::new("编辑片段")
+                PopupMenuItem::new("编辑片段…")
                     .icon(LucideIcon::Pencil)
                     .on_click(move |_, window, cx| {
                         w_edit.update(cx, |ws, cx| {
@@ -638,54 +765,40 @@ fn render_snippet_row(
                         });
                     }),
             )
-            .item(PopupMenuItem::new("删除片段").on_click(move |_, window, cx| {
-                w_del.update(cx, |ws, cx| ws.confirm_delete_snippet(&id_del, window, cx));
-            }))
+            .separator()
+            .item(
+                PopupMenuItem::new("删除片段…")
+                    .icon(LucideIcon::Trash)
+                    .on_click(move |_, window, cx| {
+                        w_del.update(cx, |ws, cx| ws.confirm_delete_snippet(&id_del, window, cx));
+                    }),
+            )
         })
         .child(
-            h_flex()
-                .min_w_0()
-                .flex_1()
-                .gap_2()
-                .items_center()
-                .child(
-                    Icon::new(LucideIcon::Code)
-                        .size(px(16.0))
-                        .text_color(purple),
-                )
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .flex_1()
-                        .child(
-                            div()
-                                .truncate()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(cx.theme().foreground)
-                                .child(snip.title),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(cmd_preview),
-                        ),
-                ),
+            Icon::new(LucideIcon::Code)
+                .size(px(14.5))
+                .text_color(cx.theme().muted_foreground),
         )
         .child(
-            Button::new(SharedString::from(format!("run-snip-{sid}")))
-                .tab_stop(false)
-                .ghost()
-                .xsmall()
-                .compact()
-                .icon(LucideIcon::Play)
-                .tooltip("发送到激活终端")
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    ws_run.update(cx, |ws, cx| ws.run_snippet(&sid1, window, cx));
-                }),
+            v_flex()
+                .min_w_0()
+                .flex_1()
+                .child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(cx.theme().foreground)
+                        .child(snip.title),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(cmd_preview),
+                ),
         )
         .into_any_element()
 }
@@ -694,6 +807,9 @@ fn render_snippet_row(
 fn render_snippets_list(
     workspace: Entity<MicaWorkspace>,
     snippets: Vec<SnippetItem>,
+    has_active_session: bool,
+    active_tab_ssh_count: usize,
+    all_connected_ssh_count: usize,
     cx: &App,
 ) -> AnyElement {
     if snippets.is_empty() {
@@ -705,21 +821,30 @@ fn render_snippets_list(
             .child(macos_squircle_badge(
                 LucideIcon::Code,
                 cx.theme().muted_foreground,
-                36.0,
-                9.0,
+                34.0,
+                8.5,
             ))
             .child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("暂无命令片段，点击右上角「+」添加常用脚本"),
+                    .child("暂无命令片段，点击右上角「+」新建"),
             )
             .into_any_element();
     }
 
     let items: Vec<AnyElement> = snippets
         .into_iter()
-        .map(|s| render_snippet_row(workspace.clone(), s, cx))
+        .map(|s| {
+            render_snippet_row(
+                workspace.clone(),
+                s,
+                has_active_session,
+                active_tab_ssh_count,
+                all_connected_ssh_count,
+                cx,
+            )
+        })
         .collect();
     v_flex().gap_0p5().children(items).into_any_element()
 }
@@ -731,87 +856,119 @@ fn render_key_row(
     cx: &App,
 ) -> AnyElement {
     let kid = entry.id.clone();
-    let kid_edit = kid.clone();
-    let kid_del = kid.clone();
-    let ws_edit = workspace.clone();
-    let ws_del = workspace;
+    let pub_key = entry.public_key_openssh.clone();
+    let is_ssh_key = entry.kind == KeychainKind::SshKey && pub_key.is_some();
+    let ws_dbl = workspace.clone();
+    let ws_ctx = workspace;
+    let id_dbl = kid.clone();
+    let id_ctx = kid.clone();
+
     let subtitle = if entry.username.is_empty() {
-        entry.kind.label().to_string()
+        entry
+            .algorithm
+            .clone()
+            .unwrap_or_else(|| entry.kind.label().to_string())
     } else {
         format!("{} · {}", entry.kind.label(), entry.username)
     };
 
-    let (icon, tint) = match entry.kind {
-        KeychainKind::PasswordIdentity => (LucideIcon::Key, cx.theme().warning),
-        KeychainKind::SshKey => (LucideIcon::KeyRound, cx.theme().success),
+    let icon = match entry.kind {
+        KeychainKind::PasswordIdentity => LucideIcon::User,
+        KeychainKind::SshKey => LucideIcon::KeyRound,
     };
 
     h_flex()
         .id(SharedString::from(format!("keychain-row-{kid}")))
-        .px_2()
+        .px_2p5()
         .py_1p5()
         .gap_2()
         .items_center()
-        .justify_between()
-        .rounded(px(7.0))
+        .rounded(px(6.5))
         .cursor_pointer()
         .hover(|s| s.bg(cx.theme().list_hover))
-        .on_click({
-            let ws_dbl = ws_edit.clone();
-            let id_dbl = kid.clone();
-            move |ev, window, cx| {
-                if ev.click_count() >= 2 {
-                    ws_dbl.update(cx, |ws, cx| {
-                        ws.open_keychain_dialog(Some(id_dbl.clone()), window, cx)
-                    });
-                }
+        .on_click(move |ev, window, cx| {
+            if ev.click_count() >= 2 {
+                ws_dbl.update(cx, |ws, cx| {
+                    ws.open_keychain_dialog(Some(id_dbl.clone()), window, cx)
+                });
             }
         })
         .context_menu(move |menu, _, _| {
-            let w_e = ws_edit.clone();
-            let id_e = kid_edit.clone();
-            let w_d = ws_del.clone();
-            let id_d = kid_del.clone();
-            menu.item(
-                PopupMenuItem::new("编辑凭据")
+            let w_e = ws_ctx.clone();
+            let id_e = id_ctx.clone();
+            let w_dep = ws_ctx.clone();
+            let id_dep = id_ctx.clone();
+            let w_d = ws_ctx.clone();
+            let id_d = id_ctx.clone();
+            let pub_copy = pub_key.clone();
+
+            let m = menu.item(
+                PopupMenuItem::new("编辑凭据…")
                     .icon(LucideIcon::Pencil)
                     .on_click(move |_, window, cx| {
                         w_e.update(cx, |ws, cx| {
                             ws.open_keychain_dialog(Some(id_e.clone()), window, cx)
                         });
                     }),
+            );
+            let m = if is_ssh_key {
+                m.item(
+                    PopupMenuItem::new("复制 .pub 公钥")
+                        .icon(LucideIcon::Copy)
+                        .on_click(move |_, _, cx| {
+                            if let Some(ref p) = pub_copy {
+                                cx.write_to_clipboard(ClipboardItem::new_string(p.clone()));
+                            }
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("部署公钥到主机 (ssh-copy-id)…")
+                        .icon(LucideIcon::Send)
+                        .on_click(move |_, window, cx| {
+                            w_dep.update(cx, |ws, cx| {
+                                ws.open_deploy_public_key_dialog(
+                                    Some(id_dep.clone()),
+                                    Vec::new(),
+                                    window,
+                                    cx,
+                                )
+                            });
+                        }),
+                )
+            } else {
+                m
+            };
+            m.separator().item(
+                PopupMenuItem::new("删除凭据…")
+                    .icon(LucideIcon::Trash)
+                    .on_click(move |_, window, cx| {
+                        w_d.update(cx, |ws, cx| ws.confirm_delete_keychain(&id_d, window, cx));
+                    }),
             )
-            .separator()
-            .item(PopupMenuItem::new("删除凭据").on_click(move |_, window, cx| {
-                w_d.update(cx, |ws, cx| ws.confirm_delete_keychain(&id_d, window, cx));
-            }))
         })
         .child(
-            h_flex()
+            Icon::new(icon)
+                .size(px(14.5))
+                .text_color(cx.theme().muted_foreground),
+        )
+        .child(
+            v_flex()
                 .min_w_0()
                 .flex_1()
-                .gap_2()
-                .items_center()
-                .child(Icon::new(icon).size(px(16.0)).text_color(tint))
                 .child(
-                    v_flex()
-                        .min_w_0()
-                        .flex_1()
-                        .child(
-                            div()
-                                .truncate()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(cx.theme().foreground)
-                                .child(entry.name),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(subtitle),
-                        ),
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(cx.theme().foreground)
+                        .child(entry.name),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(subtitle),
                 ),
         )
         .into_any_element()
@@ -820,10 +977,10 @@ fn render_key_row(
 #[inline(never)]
 fn render_keys_list(
     workspace: Entity<MicaWorkspace>,
-    entries: Vec<KeychainEntry>,
+    keychain: Vec<KeychainEntry>,
     cx: &App,
 ) -> AnyElement {
-    if entries.is_empty() {
+    if keychain.is_empty() {
         return v_flex()
             .py_10()
             .px_4()
@@ -832,21 +989,21 @@ fn render_keys_list(
             .child(macos_squircle_badge(
                 LucideIcon::KeyRound,
                 cx.theme().muted_foreground,
-                36.0,
-                9.0,
+                34.0,
+                8.5,
             ))
             .child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("暂无密钥凭据，点击右上角「+」添加后可跨多台主机共享"),
+                    .child("暂无身份或密钥，点击右上角「+」新建或生成"),
             )
             .into_any_element();
     }
 
-    let items: Vec<AnyElement> = entries
+    let items: Vec<AnyElement> = keychain
         .into_iter()
-        .map(|e| render_key_row(workspace.clone(), e, cx))
+        .map(|k| render_key_row(workspace.clone(), k, cx))
         .collect();
     v_flex().gap_0p5().children(items).into_any_element()
 }

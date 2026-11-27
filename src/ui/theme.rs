@@ -367,30 +367,89 @@ pub fn macos_squircle_badge(icon: LucideIcon, tint: Hsla, box_px: f32, radius_px
         .child(icon_el)
 }
 
+/// Classifies an environment tag (`PROD`, `STG`, `DEV`, etc.) using token-boundary matching
+/// so `NONPROD` / `non-prod` / `PREPROD` / `pre-prod` never misclassify as `PROD` danger red.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvBadgeTone {
+    Prod,
+    Staging,
+    Dev,
+    Neutral,
+}
+
+pub fn classify_env_badge(tag: &str) -> EnvBadgeTone {
+    let trimmed = tag.trim();
+    if trimmed.is_empty() {
+        return EnvBadgeTone::Neutral;
+    }
+    if trimmed.contains("非生产") {
+        return EnvBadgeTone::Dev;
+    }
+    if trimmed.contains("预发") || trimmed.contains("准生产") || trimmed.contains("灰度") {
+        return EnvBadgeTone::Staging;
+    }
+    if trimmed.contains("生产") || trimmed.contains("线上") {
+        return EnvBadgeTone::Prod;
+    }
+    if trimmed.contains("测试") || trimmed.contains("开发") || trimmed.contains("本地") {
+        return EnvBadgeTone::Dev;
+    }
+
+    let upper = trimmed.to_ascii_uppercase();
+    let tokens: Vec<&str> = upper
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    for pair in tokens.windows(2) {
+        if pair[0] == "NON" && matches!(pair[1], "PROD" | "PRD" | "PRODUCTION") {
+            return EnvBadgeTone::Dev;
+        }
+        if pair[0] == "PRE" && matches!(pair[1], "PROD" | "PRD" | "PRODUCTION") {
+            return EnvBadgeTone::Staging;
+        }
+    }
+    if tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "NONPROD" | "NONPRD" | "DEV" | "DEVELOPMENT" | "TEST" | "TESTING" | "QA" | "LOCAL"
+        )
+    }) {
+        return EnvBadgeTone::Dev;
+    }
+    if tokens.iter().any(|t| {
+        matches!(
+            *t,
+            "PREPROD" | "PREPRD" | "STG" | "STAGE" | "STAGING" | "PRE" | "UAT" | "CANARY"
+        )
+    }) {
+        return EnvBadgeTone::Staging;
+    }
+    if tokens
+        .iter()
+        .any(|t| matches!(*t, "PROD" | "PRD" | "PRODUCTION" | "ONLINE" | "LIVE"))
+    {
+        return EnvBadgeTone::Prod;
+    }
+    EnvBadgeTone::Neutral
+}
+
 /// Returns `(bg_color, fg_color)` for environment tags (`PROD`, `STG`, `DEV`, etc.).
 pub fn macos_env_badge_colors(tag: &str, cx: &App) -> (Hsla, Hsla) {
-    let upper = tag.trim().to_ascii_uppercase();
-    if upper.contains("PROD") || upper.contains("ONLINE") || upper == "PRD" || tag.contains("生产")
-    {
-        let c = cx.theme().danger;
-        (c.opacity(0.16), c)
-    } else if upper.contains("STG")
-        || upper.contains("PRE")
-        || upper.contains("UAT")
-        || tag.contains("预发")
-    {
-        let c = cx.theme().warning;
-        (c.opacity(0.16), c)
-    } else if upper.contains("DEV")
-        || upper.contains("TEST")
-        || upper.contains("LOCAL")
-        || tag.contains("测试")
-        || tag.contains("开发")
-    {
-        let c = cx.theme().success;
-        (c.opacity(0.16), c)
-    } else {
-        (cx.theme().secondary, cx.theme().muted_foreground)
+    match classify_env_badge(tag) {
+        EnvBadgeTone::Prod => {
+            let c = cx.theme().danger;
+            (c.opacity(0.14), c)
+        }
+        EnvBadgeTone::Staging => {
+            let c = cx.theme().warning;
+            (c.opacity(0.14), c)
+        }
+        EnvBadgeTone::Dev => {
+            let c = cx.theme().success;
+            (c.opacity(0.14), c)
+        }
+        EnvBadgeTone::Neutral => (cx.theme().secondary, cx.theme().muted_foreground),
     }
 }
 
@@ -505,5 +564,18 @@ mod tests {
                 spec.id
             );
         }
+    }
+
+    #[test]
+    fn env_badge_token_matching_distinguishes_prod_from_nonprod_and_preprod() {
+        assert_eq!(classify_env_badge("PROD"), EnvBadgeTone::Prod);
+        assert_eq!(classify_env_badge("us-east-prod-01"), EnvBadgeTone::Prod);
+        assert_eq!(classify_env_badge("生产集群"), EnvBadgeTone::Prod);
+        assert_eq!(classify_env_badge("NONPROD"), EnvBadgeTone::Dev);
+        assert_eq!(classify_env_badge("non-prod"), EnvBadgeTone::Dev);
+        assert_eq!(classify_env_badge("非生产"), EnvBadgeTone::Dev);
+        assert_eq!(classify_env_badge("PREPROD"), EnvBadgeTone::Staging);
+        assert_eq!(classify_env_badge("pre-prod"), EnvBadgeTone::Staging);
+        assert_eq!(classify_env_badge("INTERNAL"), EnvBadgeTone::Neutral);
     }
 }

@@ -55,6 +55,9 @@ pub enum TerminalPaneEvent {
     ToggleCollapseFloatingRequested,
     BeginFloatingMove(Point<Pixels>),
     CloseRequested,
+    BroadcastKeystroke(gpui_kit::Keystroke),
+    BroadcastImeText(String),
+    BroadcastPaste(String),
 }
 
 #[derive(Clone)]
@@ -112,6 +115,7 @@ pub struct TerminalPaneView {
     pub is_maximized_pane: bool,
     pub is_floating_pane: bool,
     pub is_floating_collapsed: bool,
+    pub is_broadcast_target: bool,
     card_hovered: bool,
     last_header_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     focus_handle: FocusHandle,
@@ -201,7 +205,12 @@ impl EntityInputHandler for TerminalPaneView {
     ) {
         self.marked_text = None;
         if !text.is_empty() {
-            self.session.update(cx, |s, cx| s.send_ime_text(text, cx));
+            let committed = text.to_string();
+            self.session
+                .update(cx, |s, cx| s.send_ime_text(&committed, cx));
+            if self.is_broadcast_target {
+                cx.emit(TerminalPaneEvent::BroadcastImeText(committed));
+            }
         }
         cx.notify();
     }
@@ -291,6 +300,7 @@ impl TerminalPaneView {
             is_maximized_pane: false,
             is_floating_pane: false,
             is_floating_collapsed: false,
+            is_broadcast_target: false,
             card_hovered: false,
             last_header_bounds: Rc::new(Cell::new(None)),
             focus_handle,
@@ -406,18 +416,31 @@ impl TerminalPaneView {
         if text.is_empty() || !matches!(session.phase, SessionPhase::Connected) {
             return;
         }
+        let broadcast = self.is_broadcast_target;
         if needs_paste_confirmation(session.mode(), &text) {
             let target = self.session.downgrade();
+            let pane_weak = cx.weak_entity();
             super::modals::open_multiline_paste_confirm_dialog(
                 text,
                 window,
                 cx,
                 move |snapshot, cx| {
                     let _ = target.update(cx, |s, cx| s.send_paste(snapshot, cx));
+                    if broadcast {
+                        let pasted = snapshot.to_string();
+                        let _ = pane_weak.update(cx, |p, cx| {
+                            if p.is_broadcast_target {
+                                cx.emit(TerminalPaneEvent::BroadcastPaste(pasted));
+                            }
+                        });
+                    }
                 },
             );
         } else {
             self.session.update(cx, |s, cx| s.send_paste(&text, cx));
+            if broadcast {
+                cx.emit(TerminalPaneEvent::BroadcastPaste(text));
+            }
         }
     }
 
@@ -690,6 +713,9 @@ impl TerminalPaneView {
         }
 
         if self.session.update(cx, |s, cx| s.handle_keystroke(ks, cx)) {
+            if self.is_broadcast_target {
+                cx.emit(TerminalPaneEvent::BroadcastKeystroke(ks.clone()));
+            }
             cx.stop_propagation();
         }
     }
@@ -1123,7 +1149,29 @@ impl Render for TerminalPaneView {
                                     cx.theme().muted_foreground
                                 })
                                 .child(pane_title),
-                        ),
+                        )
+                        .children(self.is_broadcast_target.then(|| {
+                            h_flex()
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .py_0p5()
+                                .gap_1()
+                                .items_center()
+                                .rounded(px(4.0))
+                                .bg(cx.theme().warning.opacity(0.18))
+                                .child(
+                                    Icon::new(LucideIcon::Radio)
+                                        .size(px(10.5))
+                                        .text_color(cx.theme().warning),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(cx.theme().warning)
+                                        .child("广播中"),
+                                )
+                        })),
                 )
                 .when(show_header_actions, |bar| {
                     if multi_pane && compact_header_actions {
@@ -1469,7 +1517,11 @@ impl Render for TerminalPaneView {
                 })
         };
 
-        let card_border = if is_floating {
+        let card_border = if self.is_broadcast_target {
+            cx.theme()
+                .warning
+                .opacity(if self.is_active_pane { 0.62 } else { 0.38 })
+        } else if is_floating {
             cx.theme()
                 .primary
                 .opacity(if self.is_active_pane { 0.48 } else { 0.28 })
