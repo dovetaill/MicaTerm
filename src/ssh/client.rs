@@ -62,6 +62,22 @@ pub struct SshClientHandler {
     event_tx: mpsc::UnboundedSender<SshSessionEvent>,
 }
 
+impl SshClientHandler {
+    pub fn new(
+        host: String,
+        port: u16,
+        known_hosts: KnownHostsStore,
+        event_tx: mpsc::UnboundedSender<SshSessionEvent>,
+    ) -> Self {
+        Self {
+            host,
+            port,
+            known_hosts,
+            event_tx,
+        }
+    }
+}
+
 impl client::Handler for SshClientHandler {
     type Error = anyhow::Error;
 
@@ -268,12 +284,12 @@ async fn connect_authenticated_ssh_handle(
                 "正在认证跳板机 {}@{}...",
                 jump.user, jump.host
             )));
-            let handler = SshClientHandler {
-                host: jump.host.clone(),
-                port: jump.port,
-                known_hosts: known_hosts.clone(),
-                event_tx: event_tx.clone(),
-            };
+            let handler = SshClientHandler::new(
+                jump.host.clone(),
+                jump.port,
+                known_hosts.clone(),
+                event_tx.clone(),
+            );
             let mut jump_handle = client::connect_stream(Arc::clone(&client_cfg), stream, handler)
                 .await
                 .with_context(|| format!("跳板机 `{}` SSH 握手失败", jump.host))?;
@@ -297,12 +313,12 @@ async fn connect_authenticated_ssh_handle(
         config.user, config.host
     )));
     tracing::debug!(host = %config.host, port = config.port, "TCP 流就绪，开始 russh 协议握手");
-    let handler = SshClientHandler {
-        host: config.host.clone(),
-        port: config.port,
+    let handler = SshClientHandler::new(
+        config.host.clone(),
+        config.port,
         known_hosts,
-        event_tx: event_tx.clone(),
-    };
+        event_tx.clone(),
+    );
     let mut handle = client::connect_stream(client_cfg, stream, handler)
         .await
         .with_context(|| format!("SSH 握手失败 `{}:{}`", config.host, config.port))?;

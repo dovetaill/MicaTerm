@@ -3848,7 +3848,7 @@ pub fn open_settings_modal_at(
                                                                 cx.theme().muted_foreground,
                                                             )
                                                             .child(
-                                                                "分别记住深色与浅色主题，点击顶栏太阳/月亮一键无缝切换",
+                                                                "分别记住深色与浅色主题，可在顶栏的工作区菜单中切换",
                                                             ),
                                                     ),
                                             )
@@ -4733,7 +4733,7 @@ pub fn open_settings_modal_at(
                                                 div()
                                                     .text_xs()
                                                     .text_color(cx.theme().muted_foreground)
-                                                    .child("默认关闭；开启后在顶栏显示「日志」按钮，并展开运行与诊断日志面板"),
+                                                    .child("默认关闭。开启后可在顶栏的工作区菜单中查看运行与诊断日志"),
                                             ),
                                     )
                                     .child({

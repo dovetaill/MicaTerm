@@ -4,8 +4,9 @@ use std::{path::PathBuf, sync::Arc};
 
 use gpui_kit::component::{ActiveTheme as _, TitleBar, WindowExt as _};
 use gpui_kit::{
-    App, AppContext as _, Bounds, Hsla, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
-    PlatformInput, Point, Window, WindowBounds, WindowOptions, point, px, size,
+    App, AppContext as _, Bounds, Hsla, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, PlatformInput, Point, Window, WindowBounds, WindowOptions, point, px,
+    size,
 };
 use mica_term_gpui::domain::{
     CredentialStore as _, DEFAULT_DARK_THEME_ID, DEFAULT_LIGHT_THEME_ID, HostNode,
@@ -20,6 +21,10 @@ use mica_term_gpui::ui::theme::{apply_theme_specs, terminal_tab_chrome};
 use mica_term_gpui::ui::theme_catalog::{builtin_themes, contrast_ratio, relative_luminance};
 use mica_term_gpui::ui::workspace::{PaneLayoutNode, TabSplitAxis};
 use mica_term_gpui::ui::{MicaWorkspace, register_bundled_fonts, register_keybindings};
+
+use mica_term_gpui::{sftp, ssh};
+#[path = "support/sftp.rs"]
+mod sftp_peer;
 
 struct TestDirectory(PathBuf);
 
@@ -36,10 +41,14 @@ fn rgb(color: Hsla) -> u32 {
 }
 
 fn click(position: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    click_button(MouseButton::Left, position, window, cx);
+}
+
+fn click_button(button: MouseButton, position: Point<Pixels>, window: &mut Window, cx: &mut App) {
     window.dispatch_event(
         PlatformInput::MouseDown(MouseDownEvent {
             position,
-            button: MouseButton::Left,
+            button,
             click_count: 1,
             ..Default::default()
         }),
@@ -48,7 +57,7 @@ fn click(position: Point<Pixels>, window: &mut Window, cx: &mut App) {
     window.dispatch_event(
         PlatformInput::MouseUp(MouseUpEvent {
             position,
-            button: MouseButton::Left,
+            button,
             click_count: 1,
             ..Default::default()
         }),
@@ -62,6 +71,271 @@ fn draw_and_close(window: &mut Window, cx: &mut App) {
     window.draw(cx).clear(cx);
     window.close_dialog(cx);
     assert!(!window.has_active_dialog(cx));
+}
+
+fn drag(
+    start: Point<Pixels>,
+    moves: &[Point<Pixels>],
+    modifiers: Modifiers,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    window.dispatch_event(
+        PlatformInput::MouseDown(MouseDownEvent {
+            position: start,
+            button: MouseButton::Left,
+            click_count: 1,
+            modifiers,
+            ..Default::default()
+        }),
+        cx,
+    );
+    for &position in moves {
+        window.dispatch_event(
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: Some(MouseButton::Left),
+                modifiers,
+            }),
+            cx,
+        );
+        window.refresh();
+        window.draw(cx).clear(cx);
+    }
+    window.dispatch_event(
+        PlatformInput::MouseUp(MouseUpEvent {
+            position: *moves.last().unwrap(),
+            button: MouseButton::Left,
+            click_count: 1,
+            modifiers,
+            ..Default::default()
+        }),
+        cx,
+    );
+}
+
+#[test]
+fn sftp_marquee_merges_against_the_press_and_leaves_external_drags_alone() {
+    use gpui_kit::{ExternalPaths, FileDropEvent};
+    use mica_term_gpui::sftp::{RemoteEntry, RemoteEntryKind};
+    use mica_term_gpui::ui::sftp_panel::{SftpBindingKey, SftpPanelView, SftpTarget};
+
+    let dir =
+        TestDirectory(std::env::temp_dir().join(format!("mica-marquee-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir(&dir.0).unwrap();
+    let upload = dir.0.join("upload.txt");
+    std::fs::write(&upload, b"upload fixture").unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let service = rt.block_on(sftp_peer::binding(&dir.0.join("known_hosts")));
+    gpui_kit::platform::headless()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            let (handle, panel) = gpui_kit::open_window(Default::default(), cx, |_, cx| {
+                cx.new(|_| {
+                    SftpPanelView::new(
+                        false,
+                        true,
+                        String::new(),
+                        14.,
+                        dir.0.clone(),
+                        rt.handle().clone(),
+                    )
+                })
+            })
+            .unwrap();
+            let edge = handle
+                .update(cx, |_, window, cx| {
+                    window.resize(size(px(344.), px(460.)));
+                    window.bounds_changed(cx);
+                    panel.update(cx, |p, cx| {
+                        let target = SftpTarget {
+                            binding: SftpBindingKey {
+                                session_id: "fixture".into(),
+                                conn_epoch: 1,
+                            },
+                            dir: "/files".into(),
+                            session_label: "fixture".into(),
+                        };
+                        p.sync_session(true, Some((service, target)), Some(window), cx);
+                        // Tokio is paused while the window handles input. Use a deterministic
+                        // directory snapshot with the panel's normal connected hit targets.
+                        p.entries = (0..5)
+                            .map(|i| RemoteEntry {
+                                name: format!("file-{i}"),
+                                path: format!("/files/{i}"),
+                                kind: RemoteEntryKind::File,
+                                points_to_dir: false,
+                                size_bytes: Some(1024),
+                                modified_unix: None,
+                                permissions: "-rw-r--r--".into(),
+                                raw_mode: Some(0o100644),
+                                uid: Some(1000),
+                                gid: Some(1000),
+                                owner: None,
+                                group: None,
+                            })
+                            .collect();
+                        p.loading = false;
+                        cx.notify();
+                    });
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    let rows: Vec<_> = panel
+                        .read(cx)
+                        .marquee
+                        .item_bounds
+                        .borrow()
+                        .iter()
+                        .map(|(_, b)| *b)
+                        .collect();
+                    assert_eq!(rows.len(), 5);
+                    assert!(rows.iter().all(|r| r.size.height == px(30.)));
+                    let order = panel.read(cx).ordered_entry_paths();
+                    let check = |indices: &[usize], cx: &App| {
+                        let expected: Vec<_> = indices.iter().map(|&i| order[i].clone()).collect();
+                        assert_eq!(panel.read(cx).selection.ordered_selected(&order), expected);
+                    };
+                    let left = |i: usize| point(rows[i].left() + px(32.), rows[i].center().y);
+                    let right = |i: usize| point(rows[i].right() - px(52.), rows[i].center().y);
+                    let shift = Modifiers {
+                        shift: true,
+                        ..Default::default()
+                    };
+                    let ctrl = Modifiers {
+                        control: true,
+                        ..Default::default()
+                    };
+                    drag(left(1), &[right(2)], Modifiers::default(), window, cx);
+                    check(&[1, 2], cx);
+                    drag(right(4), &[left(3)], shift, window, cx);
+                    check(&[1, 2, 3, 4], cx);
+                    drag(left(2), &[right(4), right(2)], ctrl, window, cx);
+                    check(&[1, 3, 4], cx);
+
+                    let download = point(rows[1].right() - px(20.), rows[1].center().y);
+                    window.dispatch_event(
+                        PlatformInput::MouseMove(MouseMoveEvent {
+                            position: download,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    drag(download, &[right(4)], Modifiers::default(), window, cx);
+                    check(&[1, 3, 4], cx);
+
+                    // Start and end in the blank hit area, forcing GPUI's synthetic blank click.
+                    let blank = point(left(0).x, rows[4].bottom() + px(34.));
+                    drag(blank, &[right(3), blank], shift, window, cx);
+                    check(&[1, 3, 4], cx);
+                    panel.update(cx, |p, _| p.error_message = Some("prior file error".into()));
+                    window.dispatch_event(
+                        PlatformInput::FileDrop(FileDropEvent::Entered {
+                            position: left(0),
+                            paths: ExternalPaths([upload].into_iter().collect()),
+                        }),
+                        cx,
+                    );
+                    window.dispatch_event(
+                        PlatformInput::FileDrop(FileDropEvent::Pending { position: right(4) }),
+                        cx,
+                    );
+                    assert!(cx.has_active_drag());
+                    check(&[1, 3, 4], cx);
+                    window.dispatch_event(
+                        PlatformInput::FileDrop(FileDropEvent::Submit { position: right(4) }),
+                        cx,
+                    );
+                    assert!(!cx.has_active_drag());
+                    // The upload handler clears the previous operation error as it accepts the paths.
+                    assert!(panel.read(cx).error_message.is_none());
+                    check(&[1, 3, 4], cx);
+                    click(blank, window, cx);
+                    check(&[], cx);
+
+                    panel.update(cx, |p, cx| {
+                        let file = p.entries[0].clone();
+                        p.entries.extend((5..20).map(|i| RemoteEntry {
+                            name: format!("file-{i}"),
+                            path: format!("/files/{i}"),
+                            ..file.clone()
+                        }));
+                        cx.notify();
+                    });
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    let viewport = panel.read(cx).marquee.viewport_bounds.get().unwrap();
+                    let edge = point(right(0).x, viewport.bottom() - px(3.));
+                    window.dispatch_event(
+                        PlatformInput::MouseDown(MouseDownEvent {
+                            position: left(0),
+                            button: MouseButton::Left,
+                            click_count: 1,
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    window.dispatch_event(
+                        PlatformInput::MouseMove(MouseMoveEvent {
+                            position: edge,
+                            pressed_button: Some(MouseButton::Left),
+                            ..Default::default()
+                        }),
+                        cx,
+                    );
+                    assert!(!panel.read(cx).selection.contains("/files/19"));
+                    edge
+                })
+                .unwrap();
+            cx.spawn(async move |cx| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(16))
+                        .await;
+                    let finished = handle
+                        .update(cx, |_, window, cx| {
+                            window.refresh();
+                            window.draw(cx).clear(cx);
+                            if !panel.read(cx).selection.contains("/files/19") {
+                                return false;
+                            }
+                            assert!(panel.read(cx).marquee.scroll_handle.offset().y < px(-30.));
+                            window.dispatch_event(
+                                PlatformInput::MouseUp(MouseUpEvent {
+                                    position: edge,
+                                    button: MouseButton::Left,
+                                    click_count: 1,
+                                    ..Default::default()
+                                }),
+                                cx,
+                            );
+                            let p = panel.read(cx);
+                            assert_eq!(
+                                p.selection.ordered_selected(&p.ordered_entry_paths()),
+                                p.ordered_entry_paths()
+                            );
+                            true
+                        })
+                        .unwrap();
+                    if finished {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "a stationary pointer at the bottom must extend selection"
+                    );
+                }
+                drop(rt);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
 }
 
 #[test]
@@ -350,16 +624,35 @@ fn rex_tabs_splits_floating_and_header_invariants() {
                     .unwrap();
             };
 
-            // 1. Open 1 local shell tab: `+` button hugs the tab and drag space stays wide
-            handle
-                .update(cx, |_, window, cx| {
-                    let viewport = size(px(1320.), px(820.));
-                    window.resize(viewport);
-                    window.bounds_changed(cx);
-                    workspace.update(cx, |ws, cx| ws.open_local_shell_tab(window, cx));
-                })
-                .unwrap();
+            handle.update(cx, |_, window, cx| {
+                window.resize(size(px(1320.), px(820.)));
+                window.bounds_changed(cx);
+            }).unwrap();
             redraw(cx);
+            let anchors = |cx: &App| {
+                let ws = workspace.read(cx);
+                [ws.left_vault_btn_bounds().unwrap(), ws.left_launcher_btn_bounds().unwrap()]
+            };
+            assert!(workspace.read(cx).tabs.is_empty());
+            let zero_tab_anchors = anchors(cx);
+            assert!(zero_tab_anchors.iter().all(|b| b.size == size(px(28.), px(28.))));
+            let launch_local = |cx: &mut App| {
+                let count = workspace.read(cx).tabs.len();
+                click_in_window(anchors(cx)[1].center(), cx);
+                redraw(cx);
+                assert!(workspace.read(cx).launcher.open);
+                handle.update(cx, |_, window, cx| {
+                    window.dispatch_keystroke(gpui_kit::Keystroke::parse("enter").unwrap(), cx);
+                }).unwrap();
+                redraw(cx);
+                assert!(!workspace.read(cx).launcher.open);
+                assert_eq!(workspace.read(cx).tabs.len(), count + 1);
+                let tab = workspace.read(cx).tabs.last().unwrap();
+                assert_eq!(workspace.read(cx).active_tab_id.as_ref(), Some(&tab.id));
+                assert!(!tab.active_pane.read(cx).session.read(cx).is_ssh());
+                assert_eq!(anchors(cx), zero_tab_anchors);
+            };
+            launch_local(cx);
 
             let strip_b = workspace.read(cx).tab_strip_scroll_handle().bounds();
             assert!(
@@ -372,16 +665,8 @@ fn rex_tabs_splits_floating_and_header_invariants() {
                 px(0.0)
             );
 
-            // Real hit-test: clicking ~20px to the right of the 1st tab hits `new-local-tab-btn` (`+`)
-            click_in_window(point(strip_b.right() + px(20.0), px(20.0)), cx);
-            redraw(cx);
-            assert_eq!(
-                workspace.read(cx).tabs.len(),
-                2,
-                "clicking immediately after last tab must trigger `+` new-tab button"
-            );
+            launch_local(cx);
 
-            // Clicking empty titlebar drag space (`x = 800`) does NOT steal focus from active terminal pane
             let active_pane_2 = workspace.read(cx).tabs[1].active_pane.clone();
             handle
                 .update(cx, |_, window, cx| {
@@ -390,7 +675,7 @@ fn rex_tabs_splits_floating_and_header_invariants() {
                     );
                 })
                 .unwrap();
-            click_in_window(point(px(800.0), px(20.0)), cx);
+            click_in_window(workspace.read(cx).titlebar_drag_bounds().unwrap().center(), cx);
             redraw(cx);
             assert_eq!(workspace.read(cx).tabs.len(), 2);
             handle
@@ -402,14 +687,18 @@ fn rex_tabs_splits_floating_and_header_invariants() {
                 })
                 .unwrap();
 
-            let first_tab_id = workspace.read(cx).tabs[0].id.clone();
-            handle
-                .update(cx, |_, window, cx| {
-                    workspace
-                        .update(cx, |ws, cx| ws.close_other_tabs(&first_tab_id, window, cx));
-                })
-                .unwrap();
+            let background = workspace.read(cx).tabs[0].id.clone();
+            let first_tab_id = workspace.read(cx).tabs[1].id.clone();
+            let tab_center = workspace.read(cx).tab_strip_scroll_handle().bounds_for_item(0).unwrap().center();
+            handle.update(cx, |_, window, cx| click_button(MouseButton::Middle, tab_center, window, cx)).unwrap();
             redraw(cx);
+            assert_eq!(workspace.read(cx).tabs.len(), 1);
+            assert_ne!(workspace.read(cx).tabs[0].id, background);
+            assert_eq!(workspace.read(cx).active_tab_id.as_ref(), Some(&first_tab_id));
+            assert_eq!(anchors(cx), zero_tab_anchors);
+            handle.update(cx, |_, window, cx| {
+                assert!(gpui_kit::Focusable::focus_handle(&active_pane_2, cx).is_focused(window));
+            }).unwrap();
 
             // 2. Single pane has no close button (rightmost action is `pane-split-v`, NOT `close-pane`)
             //    and terminal grid sits strictly below the 28px header
@@ -424,6 +713,26 @@ fn rex_tabs_splits_floating_and_header_invariants() {
                 grid_a,
                 header_a
             );
+            assert!(!workspace.read(cx).settings.tint_ui_with_theme);
+            for (shell_id, terminal_id) in [("cupertino-dark", "rex-daylight"), ("cupertino-light", "rex-obsidian")] {
+                let themes = builtin_themes();
+                let chrome = themes.iter().find(|t| t.id == shell_id).unwrap();
+                let terminal = themes.iter().find(|t| t.id == terminal_id).unwrap();
+                handle.update(cx, |_, window, cx| {
+                    workspace.update(cx, |ws, cx| ws.select_theme(terminal_id, window, cx));
+                    apply_theme_specs(chrome, terminal, Some(window), cx);
+                }).unwrap();
+                redraw(cx);
+                let pane = pane_a.read(cx);
+                let (bg, title, secondary) = pane.header_colors();
+                assert_eq!(rgb(bg), terminal.term_bg);
+                assert_eq!(cx.theme().mode.is_dark(), chrome.dark);
+                assert_ne!(chrome.dark, terminal.dark);
+                assert_eq!(pane.last_header_bounds().unwrap(), header_a);
+                for ink in [title, secondary] {
+                    assert!(contrast_ratio(rgb(bg), rgb(bg.blend(ink))) >= 4.5, "{shell_id} / {terminal_id}");
+                }
+            }
             // Clicking rightmost header button on a single pane triggers `pane-split-v` (splits to 2 panes),
             // proving `close-pane` is absent when `pane_count == 1`; then clicking that exact same rightmost
             // slot on the 2-pane header hits `close-pane` and restores back to 1 pane!
@@ -465,12 +774,14 @@ fn rex_tabs_splits_floating_and_header_invariants() {
                 })
                 .unwrap();
             redraw(cx);
+            assert_eq!(workspace.read(cx).tabs.len(), 15);
+            assert_eq!(anchors(cx), zero_tab_anchors);
             let strip_15 = workspace.read(cx).tab_strip_scroll_handle().bounds();
             let max_off_15 = workspace.read(cx).tab_strip_scroll_handle().max_offset();
             let cur_off_15 = workspace.read(cx).tab_strip_scroll_handle().offset();
             assert!(
-                f32::from(strip_15.right()) <= 1120.0,
-                "15-tab strip must shrink so `+`, drag_space, and right toolbar fit inside 1320px: {:?}",
+                strip_15.right() <= workspace.read(cx).titlebar_drag_bounds().unwrap().left(),
+                "15-tab strip must shrink so drag space and the right toolbar fit inside 1320px: {:?}",
                 strip_15
             );
             assert!(
@@ -491,6 +802,9 @@ fn rex_tabs_splits_floating_and_header_invariants() {
                 })
                 .unwrap();
             redraw(cx);
+
+            assert_eq!(workspace.read(cx).tabs.len(), 1);
+            assert_eq!(anchors(cx), zero_tab_anchors);
 
             // 4. Split horizontally with SSH host -> 6px shell gap & hover-target split clones target
             handle
@@ -855,6 +1169,62 @@ fn vault_hub_batch_grid_command_palette_and_new_modals_work() {
                 WorkspaceCenterMode::Vault(VaultSection::Hosts)
             );
 
+            // Drag across two actual cards, then release inside a single selected
+            // card with Shift. Both the ancestor and row click paths are exercised.
+            let check_hosts = |ids: &[String], cx: &App| {
+                assert_eq!(
+                    workspace
+                        .read(cx)
+                        .vault_host_selection
+                        .ordered_selected(&host_ids),
+                    ids
+                );
+            };
+            for layout in [
+                mica_term_gpui::ui::vault_view::HostVaultLayout::Grid,
+                mica_term_gpui::ui::vault_view::HostVaultLayout::Table,
+            ] {
+                workspace.update(cx, |ws, cx| {
+                    ws.vault_host_layout = layout;
+                    ws.vault_host_selection.clear();
+                    cx.notify();
+                });
+                redraw(cx);
+                let [first, second] = {
+                    let items = workspace.read(cx).vault_marquee.item_bounds.borrow();
+                    assert_eq!(items.len(), host_ids.len());
+                    assert_eq!(items[0].0, host_ids[0]);
+                    assert_eq!(items[1].0, host_ids[1]);
+                    [items[0].1, items[1].1]
+                };
+                handle
+                    .update(cx, |_, window, cx| {
+                        let start = point(first.left() + px(8.), first.top() + px(10.));
+                        let end = point(second.left() + px(32.), second.bottom() - px(8.));
+                        drag(start, &[end], Modifiers::default(), window, cx);
+                    })
+                    .unwrap();
+                redraw(cx);
+                check_hosts(&host_ids[..2], cx);
+                handle
+                    .update(cx, |_, window, cx| {
+                        let start = first.center();
+                        drag(
+                            start,
+                            &[start + point(px(10.), px(5.))],
+                            Modifiers {
+                                shift: true,
+                                ..Default::default()
+                            },
+                            window,
+                            cx,
+                        );
+                    })
+                    .unwrap();
+                redraw(cx);
+                check_hosts(&host_ids[..2], cx);
+            }
+
             // Switch Vault sections cleanly
             handle
                 .update(cx, |_, _, cx| {
@@ -902,13 +1272,51 @@ fn vault_hub_batch_grid_command_palette_and_new_modals_work() {
             let dims_before = pane0.read(cx).session.read(cx).dimensions();
             let bounds_before = pane0.read(cx).last_grid_bounds().unwrap();
 
+            let assert_grid = |cx: &App| {
+                assert_eq!(pane0.read(cx).session.read(cx).dimensions(), dims_before);
+                assert_eq!(pane0.read(cx).last_grid_bounds(), Some(bounds_before));
+            };
+            let titlebar = workspace.read(cx).titlebar_drag_bounds().unwrap();
+            let stage_top = titlebar.bottom();
+            let stage_left = px(6.);
+            let sensor = point(stage_left + px(4.), (stage_top + px(820. - 6.)) / 2.);
+            let pin = point(stage_left + px(248. - 22.), stage_top + px(24.));
+            let hit = |position, cx: &mut App| {
+                handle
+                    .update(cx, |_, window, cx| click(position, window, cx))
+                    .unwrap();
+                redraw(cx);
+                assert_grid(cx);
+            };
+            hit(sensor, cx);
+            assert!(workspace.read(cx).drawer.open);
+            hit(pin, cx);
+            assert!(workspace.read(cx).drawer.pinned);
+            workspace.update(cx, |ws, cx| {
+                ws.set_sidebar_section(mica_term_gpui::ui::sidebar::SidebarSection::Snippets, cx)
+            });
+            redraw(cx);
+            hit(point(pin.x - px(26.), pin.y), cx);
+            handle
+                .update(cx, |_, window, cx| draw_and_close(window, cx))
+                .unwrap();
+            redraw(cx);
+            assert_grid(cx);
+            let outside = point(bounds_before.right() - px(12.), bounds_before.center().y);
+            hit(outside, cx);
+            assert!(workspace.read(cx).drawer.open);
+            hit(pin, cx);
+            assert!(!workspace.read(cx).drawer.pinned);
+            hit(outside, cx);
+            assert!(!workspace.read(cx).drawer.open);
+
             handle
                 .update(cx, |_, window, cx| {
                     workspace.update(cx, |ws, cx| ws.toggle_command_palette(window, cx));
                 })
                 .unwrap();
             redraw(cx);
-            assert!(workspace.read(cx).command_palette_open);
+            assert!(workspace.read(cx).launcher.open);
             assert_eq!(pane0.read(cx).session.read(cx).dimensions(), dims_before);
             assert_eq!(pane0.read(cx).last_grid_bounds().unwrap(), bounds_before);
 
@@ -918,7 +1326,7 @@ fn vault_hub_batch_grid_command_palette_and_new_modals_work() {
                 })
                 .unwrap();
             redraw(cx);
-            assert!(!workspace.read(cx).command_palette_open);
+            assert!(!workspace.read(cx).launcher.open);
 
             // Toggle to Vault Hub and back without losing open tabs
             handle

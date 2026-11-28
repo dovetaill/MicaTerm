@@ -6,7 +6,9 @@
 //! and **Identities & SSH Keys** (Master-Detail inspector, SHA256 fingerprint, `.pub` copy/export,
 //! built-in SSH key generation, and one-click `ssh-copy-id` public key deployment).
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, rc::Rc};
+
+use gpui_kit::base::ElementExt as _;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
@@ -19,16 +21,15 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement as _, RenderOnce, SharedString,
+    AnyElement, App, ClipboardItem, Div, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, RenderOnce, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::domain::{
     HostNode, HostTree, KeychainEntry, KeychainKind, SnippetItem, SshAuthConfig, SshProxyConfig,
 };
-use crate::ui::brand::brand_mark_icon_element;
-use crate::ui::selection::ListSelection;
+use crate::ui::selection::{ListSelection, MarqueeModifierMode};
 use crate::ui::theme::{
     macos_env_badge_colors, macos_inset_group, macos_segmented_track, macos_squircle_badge,
 };
@@ -391,12 +392,138 @@ fn render_host_context_menu(
     )
 }
 
+fn host_quick_actions(
+    workspace: &Entity<MicaWorkspace>,
+    host_id: &str,
+    id_prefix: &str,
+    selected: bool,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let ws_connect = workspace.clone();
+    let ws_split = workspace.clone();
+    let connect_id = host_id.to_owned();
+    let split_id = host_id.to_owned();
+    let connect_button_id = SharedString::from(format!("{id_prefix}-conn-{host_id}"));
+    let split_button_id = SharedString::from(format!("{id_prefix}-split-{host_id}"));
+    let buttons = h_flex()
+        .gap_0p5()
+        .invisible()
+        .group_hover("vault-host", |s| s.visible())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            Button::new(connect_button_id)
+                .ghost()
+                .compact()
+                .xsmall()
+                .tab_stop(false)
+                .icon(LucideIcon::Terminal)
+                .tooltip("在新标签中连接")
+                .accessibility_label("连接")
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    ws_connect.update(cx, |ws, cx| {
+                        ws.connect_host_in_new_tab(&connect_id, window, cx);
+                    });
+                }),
+        )
+        .child(
+            Button::new(split_button_id)
+                .ghost()
+                .compact()
+                .xsmall()
+                .tab_stop(false)
+                .icon(LucideIcon::Columns2)
+                .tooltip("水平分屏连接")
+                .accessibility_label("水平分屏")
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    ws_split.update(cx, |ws, cx| {
+                        ws.connect_host_in_split(&split_id, true, window, cx);
+                    });
+                }),
+        );
+    h_flex()
+        .flex_shrink_0()
+        .gap_1()
+        .children(selected.then(|| {
+            div()
+                .size(px(16.0))
+                .rounded_full()
+                .bg(cx.theme().primary)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    Icon::new(LucideIcon::Check)
+                        .size(px(11.0))
+                        .text_color(cx.theme().primary_foreground),
+                )
+        }))
+        .child(buttons)
+}
+
+fn host_item(
+    item: Stateful<Div>,
+    workspace: Entity<MicaWorkspace>,
+    id: String,
+    order: Rc<[String]>,
+    cx: &App,
+) -> AnyElement {
+    let click_ws = workspace.clone();
+    let right_ws = workspace.clone();
+    let click_id = id.clone();
+    let right_id = id.clone();
+    let click_order = order.clone();
+    item.group("vault-host")
+        .on_prepaint(workspace.read(cx).vault_marquee.item_prepaint(id.clone()))
+        .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+            right_ws.update(cx, |ws, cx| {
+                ws.vault_host_selection.prepare_context_menu(&right_id);
+                cx.notify();
+            });
+        })
+        .on_click(move |ev, window, cx| {
+            click_ws.update(cx, |ws, cx| {
+                if ws.vault_marquee.consume_post_drag_click() {
+                    cx.stop_propagation();
+                    return;
+                }
+                cx.stop_propagation();
+                if ev.click_count() >= 2 {
+                    ws.vault_host_selection.select_only(click_id.clone());
+                    ws.connect_host_in_new_tab(&click_id, window, cx);
+                } else {
+                    match MarqueeModifierMode::from(ev.modifiers()) {
+                        MarqueeModifierMode::Additive => ws
+                            .vault_host_selection
+                            .select_range(&click_order, &click_id),
+                        MarqueeModifierMode::ToggleInvert => {
+                            ws.vault_host_selection.toggle(click_id.clone())
+                        }
+                        MarqueeModifierMode::Replace => {
+                            ws.vault_host_selection.select_only(click_id.clone())
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .context_menu(move |menu, _, cx| {
+            let selected = workspace
+                .read(cx)
+                .vault_host_selection
+                .ordered_selected(&order);
+            render_host_context_menu(menu, workspace.clone(), id.clone(), selected)
+        })
+        .into_any_element()
+}
+
 #[inline(never)]
 fn render_host_grid_card(
     workspace: Entity<MicaWorkspace>,
     node: HostNode,
     keychain: &[KeychainEntry],
-    ordered_ids: Vec<String>,
+    ordered_ids: Rc<[String]>,
     is_selected: bool,
     cx: &App,
 ) -> AnyElement {
@@ -423,18 +550,8 @@ fn render_host_grid_card(
             .child(cfg.environment_tag.clone())
     });
 
-    let ws_click = workspace.clone();
-    let ws_right = workspace.clone();
-    let ws_ctx = workspace.clone();
-    let ws_btn = workspace.clone();
-    let id_click = host_id.clone();
-    let id_right = host_id.clone();
-    let id_ctx = host_id.clone();
-    let id_btn = host_id.clone();
-    let ordered_click = ordered_ids.clone();
-    let ordered_ctx = ordered_ids;
-
-    v_flex()
+    let actions = host_quick_actions(&workspace, &host_id, "vault-card", is_selected, cx);
+    let item = v_flex()
         .id(SharedString::from(format!("vault-host-card-{host_id}")))
         .w(px(320.0))
         .flex_1()
@@ -461,43 +578,6 @@ fn render_host_grid_card(
             } else {
                 s.bg(cx.theme().list_hover)
             }
-        })
-        .on_mouse_down(MouseButton::Right, move |_: &MouseDownEvent, _, cx| {
-            ws_right.update(cx, |ws, cx| {
-                ws.vault_host_selection.prepare_context_menu(&id_right);
-                cx.notify();
-            });
-        })
-        .on_click(move |ev, window, cx| {
-            ws_click.update(cx, |ws, cx| {
-                if ev.click_count() >= 2 {
-                    ws.vault_host_selection.select_only(id_click.clone());
-                    ws.connect_host_in_new_tab(&id_click, window, cx);
-                } else {
-                    let mods = ev.modifiers();
-                    let primary = if cfg!(target_os = "macos") {
-                        mods.platform
-                    } else {
-                        mods.control
-                    };
-                    if mods.shift {
-                        ws.vault_host_selection
-                            .select_range(&ordered_click, &id_click);
-                    } else if primary {
-                        ws.vault_host_selection.toggle(id_click.clone());
-                    } else {
-                        ws.vault_host_selection.select_only(id_click.clone());
-                    }
-                    cx.notify();
-                }
-            });
-        })
-        .context_menu(move |menu, _, cx| {
-            let selected = ws_ctx
-                .read(cx)
-                .vault_host_selection
-                .ordered_selected(&ordered_ctx);
-            render_host_context_menu(menu, ws_ctx.clone(), id_ctx.clone(), selected)
         })
         .child(
             h_flex()
@@ -536,21 +616,7 @@ fn render_host_grid_card(
                         )
                         .children(env_pill),
                 )
-                .child(
-                    Button::new(SharedString::from(format!("vault-card-conn-{host_id}")))
-                        .tab_stop(false)
-                        .secondary()
-                        .xsmall()
-                        .px_2p5()
-                        .border_1()
-                        .label("连接")
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            ws_btn.update(cx, |ws, cx| {
-                                ws.connect_host_in_new_tab(&id_btn, window, cx)
-                            });
-                        }),
-                ),
+                .child(actions),
         )
         .child(
             h_flex()
@@ -600,8 +666,8 @@ fn render_host_grid_card(
                 .text_xs()
                 .text_color(cx.theme().muted_foreground.opacity(0.8))
                 .child(remark)
-        }))
-        .into_any_element()
+        }));
+    host_item(item, workspace, host_id, ordered_ids, cx)
 }
 
 #[inline(never)]
@@ -609,7 +675,7 @@ fn render_host_table_row(
     workspace: Entity<MicaWorkspace>,
     node: HostNode,
     keychain: &[KeychainEntry],
-    ordered_ids: Vec<String>,
+    ordered_ids: Rc<[String]>,
     is_selected: bool,
     show_divider: bool,
     cx: &App,
@@ -635,18 +701,8 @@ fn render_host_table_row(
             .child(cfg.environment_tag.clone())
     });
 
-    let ws_click = workspace.clone();
-    let ws_right = workspace.clone();
-    let ws_ctx = workspace.clone();
-    let ws_btn = workspace.clone();
-    let id_click = host_id.clone();
-    let id_right = host_id.clone();
-    let id_ctx = host_id.clone();
-    let id_btn = host_id.clone();
-    let ordered_click = ordered_ids.clone();
-    let ordered_ctx = ordered_ids;
-
-    h_flex()
+    let actions = host_quick_actions(&workspace, &host_id, "vault-row", is_selected, cx);
+    let item = h_flex()
         .id(SharedString::from(format!("vault-host-row-{host_id}")))
         .px_3p5()
         .py_2p5()
@@ -668,43 +724,6 @@ fn render_host_table_row(
             } else {
                 s.bg(cx.theme().list_hover)
             }
-        })
-        .on_mouse_down(MouseButton::Right, move |_: &MouseDownEvent, _, cx| {
-            ws_right.update(cx, |ws, cx| {
-                ws.vault_host_selection.prepare_context_menu(&id_right);
-                cx.notify();
-            });
-        })
-        .on_click(move |ev, window, cx| {
-            ws_click.update(cx, |ws, cx| {
-                if ev.click_count() >= 2 {
-                    ws.vault_host_selection.select_only(id_click.clone());
-                    ws.connect_host_in_new_tab(&id_click, window, cx);
-                } else {
-                    let mods = ev.modifiers();
-                    let primary = if cfg!(target_os = "macos") {
-                        mods.platform
-                    } else {
-                        mods.control
-                    };
-                    if mods.shift {
-                        ws.vault_host_selection
-                            .select_range(&ordered_click, &id_click);
-                    } else if primary {
-                        ws.vault_host_selection.toggle(id_click.clone());
-                    } else {
-                        ws.vault_host_selection.select_only(id_click.clone());
-                    }
-                    cx.notify();
-                }
-            });
-        })
-        .context_menu(move |menu, _, cx| {
-            let selected = ws_ctx
-                .read(cx)
-                .vault_host_selection
-                .ordered_selected(&ordered_ctx);
-            render_host_context_menu(menu, ws_ctx.clone(), id_ctx.clone(), selected)
         })
         .child(
             h_flex()
@@ -750,21 +769,8 @@ fn render_host_table_row(
                         .child(auth_badge),
                 ),
         )
-        .child(
-            Button::new(SharedString::from(format!("vault-row-conn-{host_id}")))
-                .tab_stop(false)
-                .secondary()
-                .xsmall()
-                .px_2p5()
-                .border_1()
-                .label("连接")
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    ws_btn
-                        .update(cx, |ws, cx| ws.connect_host_in_new_tab(&id_btn, window, cx));
-                }),
-        )
-        .into_any_element()
+        .child(actions);
+    host_item(item, workspace, host_id, ordered_ids, cx)
 }
 
 #[inline(never)]
@@ -773,6 +779,8 @@ fn render_hosts_section(
     layout: HostVaultLayout,
     query: &str,
     tree: &HostTree,
+    buckets: Vec<HostGroupBucket>,
+    ordered_ids: Rc<[String]>,
     recent_ids: &[String],
     keychain: &[KeychainEntry],
     selection: &ListSelection,
@@ -813,6 +821,7 @@ fn render_hosts_section(
             )
             .child(
                 h_flex()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .gap_2p5()
                     .child(
                         Button::new("vault-empty-local")
@@ -840,8 +849,6 @@ fn render_hosts_section(
             )
             .into_any_element();
     }
-
-    let (buckets, ordered_ids) = collect_grouped_hosts(tree, keychain, query);
 
     // Recent strip when query is empty
     let recent_strip = if query.trim().is_empty() {
@@ -873,6 +880,7 @@ fn render_hosts_section(
                                 .unwrap_or_default();
                             h_flex()
                                 .id(SharedString::from(format!("vault-recent-{hid}")))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .px_3()
                                 .py_2()
                                 .gap_2p5()
@@ -932,6 +940,7 @@ fn render_hosts_section(
             .into_any_element();
     }
 
+    let selected = selection.selected_set();
     let group_elements: Vec<AnyElement> = buckets
         .into_iter()
         .map(|bucket| {
@@ -972,11 +981,20 @@ fn render_hosts_section(
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(cx.theme().foreground)
-                                    .child(format!("{} · {} 台", bucket.title, bucket.hosts.len())),
+                                    .child(if group_total == bucket.hosts.len() {
+                                        format!("{} · {group_total} 台", bucket.title)
+                                    } else {
+                                        format!(
+                                            "{} · 当前 {} 台 / 整组 {group_total} 台",
+                                            bucket.title,
+                                            bucket.hosts.len()
+                                        )
+                                    }),
                             ),
                     )
                     .child(
                         h_flex()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .gap_1()
                             .items_center()
                             .when(group_total >= 2, |bar| {
@@ -991,7 +1009,7 @@ fn render_hosts_section(
                                     .xsmall()
                                     .compact()
                                     .icon(LucideIcon::Layers)
-                                    .label("多标签打开整组")
+                                    .label(format!("多标签打开整组 ({group_total} 台)"))
                                     .on_click(move |_, window, cx| {
                                         ws_tabs.update(cx, |ws, cx| {
                                             ws.connect_hosts_in_tabs(&ids_tabs, window, cx)
@@ -1007,7 +1025,7 @@ fn render_hosts_section(
                                     .xsmall()
                                     .compact()
                                     .icon(LucideIcon::LayoutGrid)
-                                    .label("分屏网格打开")
+                                    .label(format!("分屏网格打开 ({group_total} 台)"))
                                     .on_click(move |_, window, cx| {
                                         ws_grid.update(cx, |ws, cx| {
                                             ws.connect_hosts_in_grid(&ids_grid, window, cx)
@@ -1099,6 +1117,7 @@ fn render_hosts_section(
                                 .border_1()
                                 .icon(LucideIcon::Plus)
                                 .label("添加主机")
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(move |_, window, cx| {
                                     ws_add.update(cx, |ws, cx| {
                                         ws.open_host_dialog(None, fid_add.clone(), window, cx)
@@ -1113,7 +1132,7 @@ fn render_hosts_section(
                         .flex_wrap()
                         .gap_3()
                         .children(bucket.hosts.into_iter().map(|node| {
-                            let sel = selection.contains(&node.id);
+                            let sel = selected.contains(node.id.as_str());
                             render_host_grid_card(
                                 workspace.clone(),
                                 node,
@@ -1127,7 +1146,7 @@ fn render_hosts_section(
                     HostVaultLayout::Table => macos_inset_group(cx)
                         .bg(cx.theme().popover)
                         .children(bucket.hosts.into_iter().enumerate().map(|(ix, node)| {
-                            let sel = selection.contains(&node.id);
+                            let sel = selected.contains(node.id.as_str());
                             render_host_table_row(
                                 workspace.clone(),
                                 node,
@@ -2138,12 +2157,19 @@ fn render_identities_section(
 
 impl RenderOnce for VaultView {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.workspace
+            .read(cx)
+            .vault_marquee
+            .item_bounds
+            .borrow_mut()
+            .clear();
         let host_count = self.hosts_tree.hosts().len();
         let snippet_count = self.snippets.len();
         let keychain_count = self.keychain.len();
 
-        let (_, ordered_host_ids) =
+        let (buckets, ordered_host_ids) =
             collect_grouped_hosts(&self.hosts_tree, &self.keychain, &self.query);
+        let ordered_host_ids: Rc<[String]> = ordered_host_ids.into();
         let selected_batch_ids = self.host_selection.ordered_selected(&ordered_host_ids);
         let batch_count = selected_batch_ids.len();
 
@@ -2308,6 +2334,8 @@ impl RenderOnce for VaultView {
                 self.host_layout,
                 &self.query,
                 &self.hosts_tree,
+                buckets,
+                ordered_host_ids.clone(),
                 &self.recent_host_ids,
                 &self.keychain,
                 &self.host_selection,
@@ -2448,7 +2476,44 @@ impl RenderOnce for VaultView {
                     )
             });
 
-        div()
+        let content = div().flex().justify_center().child(
+            v_flex()
+                .w_full()
+                .max_w(px(1100.0))
+                .px_6()
+                .pt_4()
+                .pb(px(88.0))
+                .child(body_section),
+        );
+        let viewport = if self.section == VaultSection::Hosts {
+            let marquee = &self.workspace.read(cx).vault_marquee;
+            let blank = self.workspace.clone();
+            let scroll =
+                div()
+                    .id("vault-blank-hit-area")
+                    .child(content)
+                    .on_click(move |_, _, cx| {
+                        blank.update(cx, |ws, cx| {
+                            if ws.vault_marquee.consume_post_drag_click() {
+                                return;
+                            }
+                            ws.vault_host_selection.clear();
+                            cx.notify();
+                        });
+                    });
+            marquee
+                .viewport(scroll, self.workspace.clone(), ordered_host_ids, cx)
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .child(content)
+                .into_any_element()
+        };
+
+        v_flex()
             .id("mica-vault-hub")
             .relative()
             .size_full()
@@ -2458,137 +2523,86 @@ impl RenderOnce for VaultView {
             .overflow_hidden()
             .bg(cx.theme().background)
             .child(
-                div()
-                    .size_full()
-                    .overflow_y_scrollbar()
-                    .flex()
-                    .justify_center()
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
                     .child(
-                        v_flex()
-                            .w_full()
-                            .max_w(px(1100.0))
-                            .px_8()
-                            .pt_7()
-                            .pb(if batch_count >= 2 { px(96.0) } else { px(48.0) })
-                            .gap_6()
+                        macos_segmented_track(cx)
+                            .flex_shrink_0()
+                            .h(px(32.0))
+                            .child(render_vault_segment(
+                                "vault-seg-hosts",
+                                LucideIcon::Server,
+                                "主机",
+                                host_count,
+                                self.section == VaultSection::Hosts,
+                                VaultSection::Hosts,
+                                self.workspace.clone(),
+                                cx,
+                            ))
+                            .child(render_vault_segment(
+                                "vault-seg-snippets",
+                                LucideIcon::Code,
+                                "片段",
+                                snippet_count,
+                                self.section == VaultSection::Snippets,
+                                VaultSection::Snippets,
+                                self.workspace.clone(),
+                                cx,
+                            ))
+                            .child(render_vault_segment(
+                                "vault-seg-identities",
+                                LucideIcon::KeyRound,
+                                "身份与密钥",
+                                keychain_count,
+                                self.section == VaultSection::Identities,
+                                VaultSection::Identities,
+                                self.workspace.clone(),
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div().flex_1().min_w(px(160.0)).max_w(px(320.0)).child(
+                            Input::new(&self.search_input)
+                                .small()
+                                .min_h(px(30.0))
+                                .prefix(
+                                    Icon::new(LucideIcon::Search)
+                                        .xsmall()
+                                        .text_color(cx.theme().muted_foreground),
+                                )
+                                .cleanable(true),
+                        ),
+                    )
+                    .child(
+                        h_flex()
+                            .ml_auto()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_1()
+                            .child(section_actions)
                             .child(
-                                h_flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .gap_4()
-                                    .child(
-                                        h_flex()
-                                            .gap_3()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .size(px(36.0))
-                                                    .rounded(px(9.0))
-                                                    .border_1()
-                                                    .border_color(cx.theme().border)
-                                                    .bg(cx.theme().popover)
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(brand_mark_icon_element(18.0)),
-                                            )
-                                            .child(
-                                                v_flex()
-                                                    .gap_0p5()
-                                                    .child(
-                                                        div()
-                                                            .text_lg()
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(cx.theme().foreground)
-                                                            .child("资产库"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(cx.theme().muted_foreground)
-                                                            .child("按 Ctrl/Cmd 或 Shift 多选主机即可批量多标签或分屏网格连接"),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        Button::new("vault-open-local-btn")
-                                            .secondary()
-                                            .small()
-                                            .border_1()
-                                            .icon(LucideIcon::SquareTerminal)
-                                            .label("新建本地终端")
-                                            .on_click(move |_, window, cx| {
-                                                ws_local.update(cx, |ws, cx| {
-                                                    ws.open_local_shell_tab(window, cx)
-                                                });
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .flex_wrap()
-                                    .justify_between()
-                                    .items_center()
-                                    .gap_3()
-                                    .child(
-                                        h_flex()
-                                            .gap_3()
-                                            .items_center()
-                                            .child(
-                                                macos_segmented_track(cx)
-                                                    .h(px(32.0))
-                                                    .child(render_vault_segment(
-                                                        "vault-seg-hosts",
-                                                        LucideIcon::Server,
-                                                        "主机",
-                                                        host_count,
-                                                        self.section == VaultSection::Hosts,
-                                                        VaultSection::Hosts,
-                                                        self.workspace.clone(),
-                                                        cx,
-                                                    ))
-                                                    .child(render_vault_segment(
-                                                        "vault-seg-snippets",
-                                                        LucideIcon::Code,
-                                                        "片段",
-                                                        snippet_count,
-                                                        self.section == VaultSection::Snippets,
-                                                        VaultSection::Snippets,
-                                                        self.workspace.clone(),
-                                                        cx,
-                                                    ))
-                                                    .child(render_vault_segment(
-                                                        "vault-seg-identities",
-                                                        LucideIcon::KeyRound,
-                                                        "身份与密钥",
-                                                        keychain_count,
-                                                        self.section == VaultSection::Identities,
-                                                        VaultSection::Identities,
-                                                        self.workspace.clone(),
-                                                        cx,
-                                                    )),
-                                            )
-                                            .child(
-                                                div().w(px(248.0)).child(
-                                                    Input::new(&self.search_input)
-                                                        .small()
-                                                        .min_h(px(30.0))
-                                                        .prefix(
-                                                            Icon::new(LucideIcon::Search)
-                                                                .xsmall()
-                                                                .text_color(
-                                                                    cx.theme().muted_foreground,
-                                                                ),
-                                                        )
-                                                        .cleanable(true),
-                                                ),
-                                            ),
-                                    )
-                                    .child(section_actions),
-                            )
-                            .child(body_section),
+                                Button::new("vault-open-local-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .compact()
+                                    .icon(LucideIcon::SquareTerminal)
+                                    .tooltip("新建本地终端")
+                                    .accessibility_label("新建本地终端")
+                                    .on_click(move |_, window, cx| {
+                                        ws_local.update(cx, |ws, cx| {
+                                            ws.open_local_shell_tab(window, cx)
+                                        });
+                                    }),
+                            ),
                     ),
             )
+            .child(viewport)
             .children(floating_batch_dock)
     }
 }

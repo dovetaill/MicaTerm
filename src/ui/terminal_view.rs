@@ -15,7 +15,7 @@ use alacritty_terminal::term::TermMode;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
@@ -42,10 +42,24 @@ use crate::terminal::{
     session::SessionPhase,
 };
 use crate::ui::fonts::{TerminalFont, installed_font_names};
-use crate::ui::theme::macos_squircle_badge;
+use crate::ui::theme::{macos_hex, macos_squircle_badge};
+use crate::ui::theme_catalog::{
+    contrast_ratio, ensure_readable_fg, mix_hex, relative_luminance, rgb_to_u32,
+};
 use crate::ui::workspace::TabSplitAxis;
 
 pub const TERMINAL_PANE_HEADER_HEIGHT: f32 = 28.0;
+
+fn header_ink(seed: u32, background: u32) -> gpui_kit::Hsla {
+    let color = ensure_readable_fg(seed, background, relative_luminance(background) < 0.42, 4.5);
+    // On mid-grays such as #777777 both catalog poles (white and off-black) fall below 4.5.
+    let color = if contrast_ratio(color, background) < 4.5 {
+        0
+    } else {
+        color
+    };
+    macos_hex(color, 1.0)
+}
 
 pub enum TerminalPaneEvent {
     Activate,
@@ -347,6 +361,17 @@ impl TerminalPaneView {
 
     pub fn has_marked_text(&self) -> bool {
         self.marked_text.is_some()
+    }
+
+    /// Background, title and secondary ink for this pane's terminal palette.
+    pub fn header_colors(&self) -> (gpui_kit::Hsla, gpui_kit::Hsla, gpui_kit::Hsla) {
+        let bg = rgb_to_u32(self.palette.background);
+        let fg = rgb_to_u32(self.palette.foreground);
+        (
+            macos_hex(bg, 1.0),
+            header_ink(fg, bg),
+            header_ink(mix_hex(fg, bg, 0.28), bg),
+        )
     }
 
     pub fn last_header_bounds(&self) -> Option<Bounds<Pixels>> {
@@ -1033,19 +1058,26 @@ impl Render for TerminalPaneView {
             .get()
             .is_some_and(|b| b.size.width < px(190.0));
 
+        let bg = rgb_to_u32(palette.background);
+        let readable = |color| header_ink(color, bg);
+        let (header_bg, title_fg, muted_fg) = self.header_colors();
+        let header_button = ButtonCustomVariant::new(cx)
+            .foreground(muted_fg)
+            .hover(title_fg.opacity(0.06))
+            .active(title_fg.opacity(0.10));
+        let warning = rgb_to_u32(palette.ansi[3]);
+        let badge_bg = mix_hex(bg, warning, 0.10);
+        let badge_fg = header_ink(warning, badge_bg);
         let (pane_title, is_ssh, ssh_dot_color) = {
             let s = self.session.read(cx);
             let status_color = match s.phase {
-                SessionPhase::Connected => cx.theme().success,
-                SessionPhase::Connecting(_) | SessionPhase::AwaitingHostKey(_) => {
-                    cx.theme().warning
-                }
-                SessionPhase::Error(_) => cx.theme().danger,
-                SessionPhase::Disconnected(_) => cx.theme().muted_foreground.opacity(0.6),
+                SessionPhase::Connected => readable(rgb_to_u32(palette.ansi[2])),
+                SessionPhase::Connecting(_) | SessionPhase::AwaitingHostKey(_) => readable(warning),
+                SessionPhase::Error(_) => readable(rgb_to_u32(palette.ansi[1])),
+                SessionPhase::Disconnected(_) => muted_fg,
             };
             (s.pane_title(), s.is_ssh(), status_color)
         };
-        let header_bg = crate::terminal::colors::rgb_to_hsla(palette.background, 1.0);
 
         let pane_header = {
             let pane_for_h = cx.entity();
@@ -1135,7 +1167,7 @@ impl Render for TerminalPaneView {
                             .text_color(if is_ssh {
                                 ssh_dot_color
                             } else {
-                                cx.theme().muted_foreground
+                                muted_fg
                             }),
                         )
                         .child(
@@ -1144,9 +1176,9 @@ impl Render for TerminalPaneView {
                                 .truncate()
                                 .text_xs()
                                 .text_color(if self.is_active_pane {
-                                    cx.theme().foreground.opacity(0.86)
+                                    title_fg
                                 } else {
-                                    cx.theme().muted_foreground
+                                    muted_fg
                                 })
                                 .child(pane_title),
                         )
@@ -1158,17 +1190,17 @@ impl Render for TerminalPaneView {
                                 .gap_1()
                                 .items_center()
                                 .rounded(px(4.0))
-                                .bg(cx.theme().warning.opacity(0.18))
+                                .bg(macos_hex(badge_bg, 1.0))
                                 .child(
                                     Icon::new(LucideIcon::Radio)
                                         .size(px(10.5))
-                                        .text_color(cx.theme().warning),
+                                        .text_color(badge_fg),
                                 )
                                 .child(
                                     div()
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(cx.theme().warning)
+                                        .text_color(badge_fg)
                                         .child("广播中"),
                                 )
                         })),
@@ -1194,7 +1226,7 @@ impl Render for TerminalPaneView {
                                                 "pane-more-{entity_id}"
                                             )))
                                             .tab_stop(false)
-                                            .ghost()
+                                            .custom(header_button)
                                             .xsmall()
                                             .compact()
                                             .size(px(22.0))
@@ -1281,7 +1313,7 @@ impl Render for TerminalPaneView {
                                                 "pane-max-{entity_id}"
                                             )))
                                             .tab_stop(false)
-                                            .ghost()
+                                            .custom(header_button)
                                             .xsmall()
                                             .compact()
                                             .size(px(22.0))
@@ -1312,7 +1344,7 @@ impl Render for TerminalPaneView {
                                                 "close-pane-{entity_id}"
                                             )))
                                             .tab_stop(false)
-                                            .ghost()
+                                            .custom(header_button)
                                             .xsmall()
                                             .compact()
                                             .size(px(22.0))
@@ -1344,7 +1376,7 @@ impl Render for TerminalPaneView {
                                                 "pane-split-h-{entity_id}"
                                             )))
                                             .tab_stop(false)
-                                            .ghost()
+                                            .custom(header_button)
                                             .xsmall()
                                             .compact()
                                             .size(px(22.0))
@@ -1371,7 +1403,7 @@ impl Render for TerminalPaneView {
                                                 "pane-split-v-{entity_id}"
                                             )))
                                             .tab_stop(false)
-                                            .ghost()
+                                            .custom(header_button)
                                             .xsmall()
                                             .compact()
                                             .size(px(22.0))
@@ -1399,7 +1431,7 @@ impl Render for TerminalPaneView {
                                                     "pane-float-{entity_id}"
                                                 )))
                                                 .tab_stop(false)
-                                                .ghost()
+                                                .custom(header_button)
                                                 .xsmall()
                                                 .compact()
                                                 .size(px(22.0))
@@ -1430,7 +1462,7 @@ impl Render for TerminalPaneView {
                                                     "pane-max-{entity_id}"
                                                 )))
                                                 .tab_stop(false)
-                                                .ghost()
+                                                .custom(header_button)
                                                 .xsmall()
                                                 .compact()
                                                 .size(px(22.0))
@@ -1465,7 +1497,7 @@ impl Render for TerminalPaneView {
                                                         "pane-collapse-{entity_id}"
                                                     )))
                                                     .tab_stop(false)
-                                                    .ghost()
+                                                    .custom(header_button)
                                                     .xsmall()
                                                     .compact()
                                                     .size(px(22.0))
@@ -1497,7 +1529,7 @@ impl Render for TerminalPaneView {
                                                     "close-pane-{entity_id}"
                                                 )))
                                                 .tab_stop(false)
-                                                .ghost()
+                                                .custom(header_button)
                                                 .xsmall()
                                                 .compact()
                                                 .size(px(22.0))
@@ -2455,6 +2487,14 @@ fn take_pixel_lines(remainder: &mut f32, delta: f32) -> i32 {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn header_ink_meets_contrast_on_mid_gray_custom_terminal_backgrounds() {
+        for bg in [0x777777, 0x787878] {
+            let ink = super::header_ink(0xAAAAAA, bg);
+            assert!(super::contrast_ratio(u32::from(ink.to_rgb()) >> 8, bg) >= 4.5);
+        }
+    }
 
     #[test]
     fn paste_guard_includes_trailing_returns_and_preserves_bracketed_paste() {

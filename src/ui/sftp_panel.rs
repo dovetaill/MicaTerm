@@ -3,11 +3,13 @@
 //! external OS drag-and-drop upload (`ExternalPaths`), recursive folder transfers, safe conflict
 //! resolution, recursive non-empty directory deletion, and visual `chmod` / `chown` management.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
@@ -36,7 +38,8 @@ use crate::ui::modals::{
     open_confirm_dialog, open_remote_editor_dialog, open_sftp_name_dialog,
     open_sftp_permissions_modal, open_upload_conflict_dialog,
 };
-use crate::ui::selection::ListSelection;
+use crate::ui::marquee::{MarqueeHost, MarqueeState};
+use crate::ui::selection::{ListSelection, MarqueeModifierMode};
 use crate::ui::theme::macos_squircle_badge;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,6 +74,7 @@ pub struct SftpPanelView {
     pub error_message: Option<String>,
     pub entries: Vec<RemoteEntry>,
     pub selection: ListSelection,
+    pub marquee: MarqueeState,
     pub transfers: Vec<TransferRecord>,
     path_input: Option<Entity<InputState>>,
     focus_handle: Option<FocusHandle>,
@@ -101,6 +105,7 @@ impl SftpPanelView {
             error_message: None,
             entries: Vec::new(),
             selection: ListSelection::default(),
+            marquee: MarqueeState::default(),
             transfers: Vec::new(),
             path_input: None,
             focus_handle: None,
@@ -111,9 +116,18 @@ impl SftpPanelView {
         }
     }
 
-    fn ensure_focus_handle(&mut self, cx: &mut Context<Self>) -> FocusHandle {
+    fn ensure_focus_handle(&mut self, window: &mut Window, cx: &mut Context<Self>) -> FocusHandle {
         self.focus_handle
-            .get_or_insert_with(|| cx.focus_handle())
+            .get_or_insert_with(|| {
+                cx.observe_window_activation(window, |this, window, cx| {
+                    if !window.is_window_active() {
+                        this.marquee.cancel();
+                        cx.notify();
+                    }
+                })
+                .detach();
+                cx.focus_handle()
+            })
             .clone()
     }
 
@@ -129,6 +143,17 @@ impl SftpPanelView {
             .count()
     }
 
+    pub fn active_or_failed_transfer_count(&self) -> usize {
+        self.transfers
+            .iter()
+            .filter(|t| !matches!(t.status, TransferStatus::Completed))
+            .count()
+    }
+
+    pub fn has_active_or_failed_transfers(&self) -> bool {
+        self.active_or_failed_transfer_count() > 0
+    }
+
     pub fn ordered_entry_paths(&self) -> Vec<String> {
         self.entries.iter().map(|e| e.path.clone()).collect()
     }
@@ -142,46 +167,65 @@ impl SftpPanelView {
             .collect()
     }
 
-    pub fn set_panel_visible(
-        &mut self,
-        visible: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.panel_visible = visible;
-        if visible && self.service.is_some() {
-            self.load_directory(Some(window), cx, false);
-        } else {
-            cx.notify();
+    fn selection_summary(&self, selected: &HashSet<&str>) -> String {
+        let mut entries = self
+            .entries
+            .iter()
+            .filter(|entry| selected.contains(entry.path.as_str()));
+        let Some(first) = entries.next() else {
+            return format!("{} 个项目", self.entries.len());
+        };
+        if selected.len() == 1 {
+            let owner = first
+                .owner
+                .clone()
+                .or_else(|| first.uid.map(|id| id.to_string()));
+            let group = first
+                .group
+                .clone()
+                .or_else(|| first.gid.map(|id| id.to_string()));
+            let permissions = if first.permissions.is_empty() {
+                "--"
+            } else {
+                &first.permissions
+            };
+            return format!(
+                "{permissions} · {}:{} · {}",
+                owner.as_deref().unwrap_or("--"),
+                group.as_deref().unwrap_or("--"),
+                first.formatted_mtime()
+            );
         }
+        let bytes: u64 = std::iter::once(first)
+            .chain(entries)
+            .filter(|e| e.kind == RemoteEntryKind::File)
+            .filter_map(|e| e.size_bytes)
+            .sum();
+        format!("已选 {} 项 · 合计 {}", selected.len(), format_bytes(bytes))
     }
 
-    pub fn bind_session(
+    pub fn sync_session(
         &mut self,
+        visible: bool,
         binding: Option<(SftpService, SftpTarget)>,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if let (Some(cur), Some((_, next))) = (&mut self.target, &binding)
-            && cur.binding == next.binding
-        {
-            let mut changed = false;
-            if cur.session_label != next.session_label {
-                cur.session_label = next.session_label.clone();
-                changed = true;
-            }
-            if cur.dir.is_empty() && !next.dir.is_empty() {
-                cur.dir = next.dir.clone();
-                self.load_directory(window, cx, false);
-                return;
-            }
-            if changed {
-                cx.notify();
-            }
-            return;
+        let next = binding.as_ref().map(|(_, target)| target);
+        fn location(t: &SftpTarget) -> (&SftpBindingKey, &str) {
+            (&t.binding, &t.dir)
         }
+        let reload = self.panel_visible != visible
+            || self.target.as_ref().map(location) != next.map(location);
+        let label_changed =
+            self.target.as_ref().map(|t| &t.session_label) != next.map(|t| &t.session_label);
+        self.panel_visible = visible;
         (self.service, self.target) = binding.unzip();
-        self.load_directory(window, cx, false);
+        if reload {
+            self.load_directory(window, cx, false);
+        } else if label_changed {
+            cx.notify();
+        }
     }
 
     pub fn current_path(&self) -> &str {
@@ -199,6 +243,7 @@ impl SftpPanelView {
     }
 
     fn begin_listing(&mut self, preserve_selection: bool) {
+        self.marquee.cancel();
         self.nav_seq += 1;
         self.entries.clear();
         if !preserve_selection {
@@ -458,27 +503,7 @@ impl SftpPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some("选择要上传的文件".into()),
-        });
-        let win_handle = window.window_handle();
-        cx.spawn(async move |weak, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else {
-                return;
-            };
-            if paths.is_empty() {
-                return;
-            }
-            let _ = cx.update_window(win_handle, |_, window, cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    this.enqueue_upload_paths(paths, dest_dir_override, window, cx);
-                });
-            });
-        })
-        .detach();
+        self.prompt_upload_paths(false, dest_dir_override, window, cx);
     }
 
     pub fn trigger_upload_folders(
@@ -487,24 +512,51 @@ impl SftpPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.prompt_upload_paths(true, dest_dir_override, window, cx);
+    }
+
+    fn prompt_upload_paths(
+        &mut self,
+        folders: bool,
+        dest_dir_override: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((service, target)) = self.operation_target() else {
+            return;
+        };
         let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
+            files: !folders,
+            directories: folders,
             multiple: true,
-            prompt: Some("选择要上传的文件夹".into()),
+            prompt: Some(
+                if folders {
+                    "选择要上传的文件夹"
+                } else {
+                    "选择要上传的文件"
+                }
+                .into(),
+            ),
         });
-        let win_handle = window.window_handle();
-        cx.spawn(async move |weak, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else {
-                return;
-            };
-            if paths.is_empty() {
-                return;
-            }
-            let _ = cx.update_window(win_handle, |_, window, cx| {
-                let _ = weak.update(cx, |this, cx| {
-                    this.enqueue_upload_paths(paths, dest_dir_override, window, cx);
-                });
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = rx
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|result| result);
+            let _ = weak.update_in(cx, |this, window, cx| match result {
+                Ok(Some(paths)) => this.enqueue_upload_paths_for_target(
+                    service,
+                    target,
+                    paths,
+                    dest_dir_override,
+                    window,
+                    cx,
+                ),
+                Ok(None) => {}
+                Err(err) => window.push_notification(
+                    Notification::error(format!("选择上传路径失败：{err:#}")),
+                    cx,
+                ),
             });
         })
         .detach();
@@ -517,23 +569,44 @@ impl SftpPanelView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some((service, target)) = self.operation_target() {
+            self.enqueue_upload_paths_for_target(
+                service,
+                target,
+                sources,
+                dest_dir_override,
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn enqueue_upload_paths_for_target(
+        &mut self,
+        service: SftpService,
+        mut target: SftpTarget,
+        sources: Vec<PathBuf>,
+        dest_dir_override: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if sources.is_empty() {
             return;
         }
-        let Some((service, target)) = self.operation_target() else {
-            return;
-        };
-        self.error_message = None;
-        cx.notify();
+        if self.shows_target(&target) {
+            self.error_message = None;
+            cx.notify();
+        }
 
         let rt = self.tokio_handle.clone();
         let win_handle = window.window_handle();
 
         cx.spawn(async move |weak, cx| {
             let service_plan = service.clone();
-            let target_dir_seed = dest_dir_override
-                .clone()
-                .unwrap_or_else(|| target.dir.clone());
+            if let Some(dir) = dest_dir_override {
+                target.dir = dir;
+            }
+            let target_dir_seed = target.dir.clone();
             let plan_res = rt
                 .spawn(async move {
                     let base_dir = if target_dir_seed.is_empty() {
@@ -554,30 +627,25 @@ impl SftpPanelView {
             let (base_dir, plan) = match plan_res {
                 Ok(pair) => pair,
                 Err(err) => {
-                    let msg = format!("准备上传失败：{err:#}");
                     let _ = cx.update_window(win_handle, |_, window, cx| {
                         let _ = weak.update(cx, |this, cx| {
-                            this.report_error_for_target(&target, msg, Some(window), cx);
+                            this.finish_file_operation(
+                                &target,
+                                Err(err.context("准备上传失败")),
+                                window,
+                                cx,
+                            );
                         });
                     });
                     return;
                 }
             };
+            target.dir = base_dir;
 
             if plan.files.is_empty() {
                 let _ = cx.update_window(win_handle, |_, window, cx| {
                     let _ = weak.update(cx, |this, cx| {
-                        let refresh_target = SftpTarget {
-                            dir: base_dir.clone(),
-                            ..target.clone()
-                        };
-                        if this.shows_target(&refresh_target)
-                            || (dest_dir_override.is_none()
-                                && this.target.as_ref().map(|t| &t.binding)
-                                    == Some(&target.binding))
-                        {
-                            this.load_directory(Some(window), cx, true);
-                        }
+                        this.finish_file_operation(&target, Ok(()), window, cx);
                         if !plan.directories.is_empty() {
                             window.push_notification(
                                 Notification::success(format!(
@@ -604,7 +672,7 @@ impl SftpPanelView {
                 for (tid, item) in queued_items.iter().rev() {
                     let display_name = item
                         .remote_path
-                        .strip_prefix(&format!("{}/", base_dir.trim_end_matches('/')))
+                        .strip_prefix(&format!("{}/", target.dir.trim_end_matches('/')))
                         .unwrap_or(&item.remote_path)
                         .to_string();
                     this.transfers.insert(
@@ -782,13 +850,11 @@ impl SftpPanelView {
 
             let _ = cx.update_window(win_handle, |_, window, cx| {
                 let _ = weak.update(cx, |this, cx| {
-                    if any_succeeded
-                        && this.target.as_ref().map(|t| &t.binding) == Some(&target.binding)
-                    {
-                        this.load_directory(Some(window), cx, true);
+                    if any_succeeded {
+                        this.finish_file_operation(&target, Ok(()), window, cx);
                     }
                     if let Some(err) = first_error {
-                        this.report_error_for_target(&target, err, Some(window), cx);
+                        this.finish_file_operation(&target, Err(anyhow::anyhow!(err)), window, cx);
                     }
                 });
             });
@@ -1428,6 +1494,12 @@ impl SftpPanelView {
     }
 }
 
+impl MarqueeHost for SftpPanelView {
+    fn marquee_selection(&mut self) -> (&mut MarqueeState, &mut ListSelection) {
+        (&mut self.marquee, &mut self.selection)
+    }
+}
+
 impl Focusable for SftpPanelView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.focus_handle
@@ -1440,6 +1512,7 @@ impl Focusable for SftpPanelView {
 fn render_sftp_entry_row(
     panel_ent: Entity<SftpPanelView>,
     entry: RemoteEntry,
+    marquee: &MarqueeState,
     nav_seq: u64,
     is_sel: bool,
     cx: &App,
@@ -1449,37 +1522,10 @@ fn render_sftp_entry_row(
     let is_symlink = entry.kind == RemoteEntryKind::Symlink;
     let is_other = entry.kind == RemoteEntryKind::Other;
     let size_label = entry.formatted_size();
-    let time_label = entry.formatted_mtime();
     let display_name = if is_symlink {
         format!("{} ↗", entry.name)
     } else {
         entry.name.clone()
-    };
-
-    let owner_part = match (&entry.owner, &entry.group) {
-        (Some(u), Some(g)) if u == g => Some(u.clone()),
-        (Some(u), Some(g)) => Some(format!("{u}:{g}")),
-        (Some(u), None) => Some(u.clone()),
-        (None, Some(g)) => Some(format!(":{g}")),
-        (None, None) => entry.uid.map(|u| u.to_string()),
-    };
-    let mut meta_segments = Vec::with_capacity(4);
-    if !nav_dir {
-        meta_segments.push(size_label);
-    }
-    if !entry.permissions.is_empty() {
-        meta_segments.push(entry.permissions.clone());
-    }
-    if let Some(owner) = owner_part {
-        meta_segments.push(owner);
-    }
-    if time_label != "--" {
-        meta_segments.push(time_label);
-    }
-    let subtitle = if meta_segments.is_empty() {
-        "--".to_string()
-    } else {
-        meta_segments.join(" · ")
     };
 
     let row_path = entry.path.clone();
@@ -1493,8 +1539,11 @@ fn render_sftp_entry_row(
 
     h_flex()
         .id(SharedString::from(format!("sftp-row-{}", entry.path)))
+        .group("sftp-entry")
+        .on_prepaint(marquee.item_prepaint(entry.path.clone()))
+        .h(px(30.0))
+        .flex_shrink_0()
         .px_2p5()
-        .py_1p5()
         .gap_2()
         .items_center()
         .justify_between()
@@ -1518,7 +1567,7 @@ fn render_sftp_entry_row(
                 // Update selection for context menu WITHOUT stopping propagation so ContextMenuExt opens cleanly
                 panel_right.update(cx, |panel, cx| {
                     if panel.nav_seq == nav_seq {
-                        let fh = panel.ensure_focus_handle(cx);
+                        let fh = panel.ensure_focus_handle(window, cx);
                         fh.focus(window, cx);
                         panel.selection.prepare_context_menu(&row_path);
                         cx.notify();
@@ -1528,10 +1577,13 @@ fn render_sftp_entry_row(
         )
         .on_click(move |ev, window, cx| {
             panel_click.update(cx, |panel, cx| {
+                if panel.marquee.consume_post_drag_click() {
+                    return;
+                }
                 if panel.nav_seq != nav_seq {
                     return;
                 }
-                let fh = panel.ensure_focus_handle(cx);
+                let fh = panel.ensure_focus_handle(window, cx);
                 fh.focus(window, cx);
                 if ev.click_count() >= 2 {
                     panel.selection.select_only(entry_click.path.clone());
@@ -1541,19 +1593,17 @@ fn render_sftp_entry_row(
                         panel.open_remote_file_editor(entry_click.clone(), window, cx);
                     }
                 } else {
-                    let mods = ev.modifiers();
-                    let primary = if cfg!(target_os = "macos") {
-                        mods.platform
-                    } else {
-                        mods.control
-                    };
-                    if mods.shift {
-                        let ordered = panel.ordered_entry_paths();
-                        panel.selection.select_range(&ordered, &entry_click.path);
-                    } else if primary {
-                        panel.selection.toggle(entry_click.path.clone());
-                    } else {
-                        panel.selection.select_only(entry_click.path.clone());
+                    match MarqueeModifierMode::from(ev.modifiers()) {
+                        MarqueeModifierMode::Additive => {
+                            let ordered = panel.ordered_entry_paths();
+                            panel.selection.select_range(&ordered, &entry_click.path);
+                        }
+                        MarqueeModifierMode::ToggleInvert => {
+                            panel.selection.toggle(entry_click.path.clone());
+                        }
+                        MarqueeModifierMode::Replace => {
+                            panel.selection.select_only(entry_click.path.clone());
+                        }
                     }
                     cx.notify();
                 }
@@ -1779,76 +1829,79 @@ fn render_sftp_entry_row(
             menu
         })
         .child(
-            h_flex()
+            Icon::new(if nav_dir {
+                LucideIcon::Folder
+            } else {
+                LucideIcon::File
+            })
+            .small()
+            .text_color(if nav_dir {
+                cx.theme().primary
+            } else {
+                cx.theme().muted_foreground
+            }),
+        )
+        .child(
+            div()
                 .min_w_0()
                 .flex_1()
-                .gap_2()
-                .items_center()
-                .child(if nav_dir {
-                    Icon::new(LucideIcon::Folder)
-                        .small()
-                        .text_color(cx.theme().primary.opacity(0.85))
+                .truncate()
+                .text_xs()
+                .font_weight(if nav_dir {
+                    FontWeight::MEDIUM
                 } else {
-                    Icon::new(LucideIcon::File)
-                        .small()
-                        .text_color(cx.theme().muted_foreground)
+                    FontWeight::NORMAL
                 })
-                .child(
-                    v_flex()
-                        .min_w_0()
-                        .flex_1()
-                        .child(
-                            div()
-                                .truncate()
-                                .text_xs()
-                                .font_weight(if nav_dir {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(cx.theme().foreground)
-                                .child(display_name),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_xs()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_color(cx.theme().muted_foreground)
-                                .child(subtitle),
-                        ),
-                ),
+                .text_color(cx.theme().foreground)
+                .child(display_name),
         )
-        .children((!nav_dir && !is_other).then(|| {
-            Button::new(SharedString::from(format!("dl-btn-{}", entry.path)))
-                .tab_stop(false)
-                .ghost()
-                .xsmall()
-                .compact()
-                .icon(LucideIcon::Download)
-                .tooltip("下载到本地")
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    panel_dl.update(cx, |p, cx| {
-                        if p.nav_seq == nav_seq {
-                            p.trigger_download_single(entry_dl.clone(), window, cx);
-                        }
-                    });
-                })
-        }))
+        .child(
+            div()
+                .text_xs()
+                .text_right()
+                .text_color(cx.theme().muted_foreground)
+                .child(size_label),
+        )
+        .child(
+            div()
+                .w(px(20.0))
+                .flex_shrink_0()
+                .invisible()
+                .group_hover("sftp-entry", |s| s.visible())
+                .children((!nav_dir && !is_other).then(|| {
+                    Button::new(SharedString::from(format!("dl-btn-{}", entry.path)))
+                        .tab_stop(false)
+                        .ghost()
+                        .xsmall()
+                        .compact()
+                        .icon(LucideIcon::Download)
+                        .tooltip("下载到本地")
+                        .accessibility_label("下载到本地")
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            panel_dl.update(cx, |p, cx| {
+                                if p.nav_seq == nav_seq {
+                                    p.trigger_download_single(entry_dl.clone(), window, cx);
+                                }
+                            });
+                        })
+                })),
+        )
         .into_any_element()
 }
 
 impl Render for SftpPanelView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let focus_handle = self.ensure_focus_handle(cx);
+        self.marquee.item_bounds.borrow_mut().clear();
+        let focus_handle = self.ensure_focus_handle(window, cx);
         let connected = self.service.is_some();
         let cur_dir = self.current_path().to_owned();
         let has_resolved_dir = connected && !cur_dir.is_empty();
         let can_up = has_resolved_dir && parent_remote_path(&cur_dir).is_some();
         let path_input = self.ensure_path_input(window, cx);
         let follow = self.follow_cwd;
-        let selected_count = self.selection.len();
+        let selected = self.selection.selected_set();
         let session_badge = self
             .target
             .as_ref()
@@ -1877,7 +1930,10 @@ impl Render for SftpPanelView {
                 .justify_center()
                 .on_click(move |_, window, cx| {
                     panel_blank_click.update(cx, |this, cx| {
-                        let fh = this.ensure_focus_handle(cx);
+                        if this.marquee.consume_post_drag_click() {
+                            return;
+                        }
+                        let fh = this.ensure_focus_handle(window, cx);
                         fh.focus(window, cx);
                         if !this.selection.is_empty() {
                             this.selection.clear();
@@ -2003,8 +2059,15 @@ impl Render for SftpPanelView {
                 .iter()
                 .cloned()
                 .map(|entry| {
-                    let is_sel = self.selection.contains(&entry.path);
-                    render_sftp_entry_row(panel_ent.clone(), entry, self.nav_seq, is_sel, cx)
+                    let is_sel = selected.contains(entry.path.as_str());
+                    render_sftp_entry_row(
+                        panel_ent.clone(),
+                        entry,
+                        &self.marquee,
+                        self.nav_seq,
+                        is_sel,
+                        cx,
+                    )
                 })
                 .collect();
 
@@ -2082,13 +2145,7 @@ impl Render for SftpPanelView {
                                             .text_xs()
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(cx.theme().foreground)
-                                            .child(if selected_count > 1 {
-                                                format!(
-                                                    "SFTP · {session_badge} (已选 {selected_count})"
-                                                )
-                                            } else {
-                                                format!("SFTP · {session_badge}")
-                                            }),
+                                            .child(format!("SFTP · {session_badge}")),
                                     ),
                             )
                             .child(
@@ -2256,16 +2313,39 @@ impl Render for SftpPanelView {
                     )
             }))
             .child(
-                div()
-                    .id("sftp-entries-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .px_2()
-                    .py_1p5()
-                    .child(list_body),
+                self.marquee.viewport(
+                    div()
+                        .id("sftp-entries-scroll")
+                        .child(div().px_2().py_1p5().min_h_full().child(list_body)),
+                    cx.entity(),
+                    self.ordered_entry_paths().into(),
+                    cx,
+                ),
+            )
+            .child(
+                h_flex()
+                    .h(px(24.0))
+                    .flex_shrink_0()
+                    .items_center()
+                    .px_3()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(self.selection_summary(&selected)),
+                    ),
             )
             .children((!self.transfers.is_empty()).then(|| {
+                let mut queue: Vec<_> = self.transfers.iter().collect();
+                queue.sort_by_key(|t| match t.status {
+                    TransferStatus::Running => 0,
+                    TransferStatus::Queued => 1,
+                    TransferStatus::Failed(_) => 2,
+                    TransferStatus::Completed => 3,
+                });
                 v_flex()
                     .max_h(px(176.0))
                     .border_t_1()
@@ -2295,11 +2375,7 @@ impl Render for SftpPanelView {
                                     .on_click(move |_, _, cx| {
                                         view_clear_tx.update(cx, |this, cx| {
                                             this.transfers.retain(|t| {
-                                                matches!(
-                                                    t.status,
-                                                    TransferStatus::Queued
-                                                        | TransferStatus::Running
-                                                )
+                                                !matches!(t.status, TransferStatus::Completed)
                                             });
                                             cx.notify();
                                         });
@@ -2307,10 +2383,10 @@ impl Render for SftpPanelView {
                             ),
                     )
                     .child(
-                        div().w_full().min_w_0().overflow_y_scrollbar().child(
+                        div().w_full().min_h_0().min_w_0().overflow_y_scrollbar().child(
                             v_flex()
                                 .gap_1p5()
-                                .children(self.transfers.iter().take(8).map(|tr| {
+                                .children(queue.into_iter().map(|tr| {
                                     let ratio = tr.progress_ratio();
                                     let is_running = matches!(tr.status, TransferStatus::Running);
                                     let is_failed = matches!(tr.status, TransferStatus::Failed(_));
@@ -2344,6 +2420,47 @@ impl Render for SftpPanelView {
                                         TransferDirection::Upload => LucideIcon::Upload,
                                         TransferDirection::Download => LucideIcon::Download,
                                     };
+                                    let status = div()
+                                        .id(SharedString::from(format!("transfer-status-{}", tr.id)))
+                                        .flex_shrink_0()
+                                        .max_w(px(184.0))
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(if is_failed {
+                                            cx.theme().danger
+                                        } else {
+                                            cx.theme().muted_foreground
+                                        })
+                                        .child(status_text);
+                                    let status = if let TransferStatus::Failed(error) = &tr.status {
+                                        let error = error.clone();
+                                        status.tooltip(move |window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(error.clone())
+                                                .build(window, cx)
+                                        })
+                                    } else {
+                                        status
+                                    };
+                                    let remove = matches!(
+                                        tr.status,
+                                        TransferStatus::Completed | TransferStatus::Failed(_)
+                                    ).then(|| {
+                                        let id = tr.id.clone();
+                                        let panel = cx.entity();
+                                        Button::new(SharedString::from(format!("remove-transfer-{id}")))
+                                            .ghost()
+                                            .xsmall()
+                                            .compact()
+                                            .icon(LucideIcon::X)
+                                            .accessibility_label("移除传输记录")
+                                            .tooltip("移除这条记录")
+                                            .on_click(move |_, _, cx| {
+                                                panel.update(cx, |p, cx| {
+                                                    p.transfers.retain(|t| t.id != id);
+                                                    cx.notify();
+                                                });
+                                            })
+                                    });
                                     v_flex()
                                         .gap_1()
                                         .child(
@@ -2377,19 +2494,8 @@ impl Render for SftpPanelView {
                                                                 )),
                                                         ),
                                                 )
-                                                .child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .max_w(px(184.0))
-                                                        .truncate()
-                                                        .text_xs()
-                                                        .text_color(if is_failed {
-                                                            cx.theme().danger
-                                                        } else {
-                                                            cx.theme().muted_foreground
-                                                        })
-                                                        .child(status_text),
-                                                ),
+                                                .child(status)
+                                                .children(remove),
                                         )
                                         .children(is_running.then(|| {
                                             let fill_pct = ratio.unwrap_or(0.15).clamp(0.03, 1.0);
@@ -2416,6 +2522,12 @@ impl Render for SftpPanelView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use crate::{sftp, ssh};
+    #[cfg(target_os = "linux")]
+    mod peer {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/sftp.rs"));
+    }
 
     fn panel() -> SftpPanelView {
         SftpPanelView::new(
@@ -2458,6 +2570,76 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn upload_picker_snapshot_survives_navigation_rebinding_and_disconnect() {
+        let known_hosts =
+            std::env::temp_dir().join(format!("mica-upload-{}", uuid::Uuid::new_v4()));
+        let service = peer::binding(&known_hosts).await;
+        gpui_kit::platform::headless()
+            .with_assets(gpui_kit::assets::AllAssets)
+            .run(move |cx| {
+                gpui_kit::init(cx);
+                let (window, view) =
+                    gpui_kit::open_window(Default::default(), cx, |_, cx| cx.new(|_| panel()))
+                        .unwrap();
+                window
+                    .update(cx, |_, window, cx| {
+                        view.update(cx, |p, cx| {
+                            let a = target("A", 1, "/origin");
+                            p.sync_session(
+                                true,
+                                Some((service.clone(), a.clone())),
+                                Some(window),
+                                cx,
+                            );
+                            let (origin_service, origin) = p.operation_target().unwrap();
+                            p.navigate_to("/other".into(), Some(window), cx);
+                            assert!(!p.shows_target(&origin));
+                            p.sync_session(
+                                true,
+                                Some((service, target("B", 2, "/new"))),
+                                Some(window),
+                                cx,
+                            );
+                            assert_ne!(p.operation_target().unwrap().1.binding, origin.binding);
+                            p.sync_session(false, None, Some(window), cx);
+                            assert!(p.operation_target().is_none());
+                            assert_eq!((origin.binding, origin.dir), (a.binding, a.dir));
+                            assert_eq!(origin_service.configured_initial_dir(), Some("/files"));
+                        });
+                    })
+                    .unwrap();
+                cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+            });
+        std::fs::remove_file(known_hosts).unwrap();
+    }
+
+    #[tokio::test]
+    async fn status_summary_shows_metadata_and_sums_only_regular_files() {
+        let mut p = panel();
+        let mut entry = file("a");
+        entry.permissions = "-rwxr-xr-x".into();
+        entry.owner = Some("dev".into());
+        entry.group = Some("dev".into());
+        entry.size_bytes = Some(1536);
+        let mut link = file("link");
+        link.kind = RemoteEntryKind::Symlink;
+        link.size_bytes = Some(1024);
+        p.entries = vec![entry, link];
+        assert_eq!(p.selection_summary(&p.selection.selected_set()), "2 个项目");
+        p.selection.select_only("/a");
+        assert_eq!(
+            p.selection_summary(&p.selection.selected_set()),
+            "-rwxr-xr-x · dev:dev · --"
+        );
+        p.selection.toggle("/link");
+        assert_eq!(
+            p.selection_summary(&p.selection.selected_set()),
+            "已选 2 项 · 合计 1.5 KB"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn detached_path_inputs_and_file_errors_follow_the_originating_directory() {
         gpui_kit::platform::headless()
             .with_assets(gpui_kit::assets::AllAssets)
@@ -2496,7 +2678,7 @@ mod tests {
                             let seq = p.nav_seq;
                             p.finish_file_operation(&a, Ok(()), window, cx);
                             assert_eq!(p.nav_seq, seq);
-                            p.bind_session(None, Some(window), cx);
+                            p.sync_session(true, None, Some(window), cx);
                             assert!(new_input.read(cx).value().is_empty());
                             assert!(p.current_path().is_empty() && !p.loading);
                         })

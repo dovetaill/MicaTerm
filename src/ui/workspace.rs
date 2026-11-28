@@ -7,6 +7,7 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::ElementExt as _;
@@ -29,8 +30,8 @@ use gpui_kit::{
     FocusHandle, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
     PathPromptOptions, Pixels, Point, Render, SharedString, StatefulInteractiveElement as _,
-    StyleRefinement, Styled as _, WeakEntity, Window, WindowControlArea, canvas, div,
-    prelude::FluentBuilder as _, px,
+    StyleRefinement, Styled as _, Task, WeakEntity, WeakFocusHandle, Window, WindowControlArea,
+    canvas, div, prelude::FluentBuilder as _, px,
 };
 use tokio::sync::mpsc;
 
@@ -53,6 +54,7 @@ use crate::ui::floating_pane::{
     FloatingBorderParticles, FloatingRect, ResizeEdge, apply_resize_delta, clamp_floating_rect,
     render_floating_pane_shell,
 };
+use crate::ui::marquee::{MarqueeHost, MarqueeState};
 use crate::ui::modals::{
     ConnectedSessionChoice, SshHostModalInit, open_confirm_dialog, open_deploy_public_key_modal,
     open_generate_ssh_key_modal, open_keychain_modal, open_session_picker_modal,
@@ -75,13 +77,47 @@ pub enum WorkspaceCenterMode {
     Terminals,
 }
 
-#[derive(Clone)]
-enum PaletteAction {
+gpui_kit::actions!(
+    mica_launcher,
+    [
+        LauncherConfirmSplitHorizontal,
+        LauncherConfirmSplitVertical,
+        LauncherNextCategory,
+        LauncherPrevCategory,
+    ]
+);
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum LauncherCategory {
+    #[default]
+    All,
+    Hosts,
+    Snippets,
+    Commands,
+}
+
+impl LauncherCategory {
+    const ORDER: [Self; 4] = [Self::All, Self::Hosts, Self::Snippets, Self::Commands];
+}
+
+fn parse_launcher_query(raw: &str, category: LauncherCategory) -> (LauncherCategory, &str) {
+    for (prefix, forced) in [
+        ('@', LauncherCategory::Hosts),
+        ('>', LauncherCategory::Commands),
+        ('/', LauncherCategory::Snippets),
+    ] {
+        if let Some(query) = raw.strip_prefix(prefix) {
+            return (forced, query.trim());
+        }
+    }
+    (category, raw.trim())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaletteAction {
     ConnectHostTab(String),
-    ConnectHostSplitH(String),
     ConnectGroupGrid(String),
     RunSnippetActive(String),
-    RunSnippetAllSsh(String),
     OpenVault(VaultSection),
     NewLocalTab,
     NewSshHost,
@@ -92,6 +128,339 @@ enum PaletteAction {
     ToggleSftpPanel,
     ToggleLeftSidebar,
     OpenSettings,
+    SwitchCategory(LauncherCategory),
+    LoadMoreHosts,
+}
+
+const LAUNCHER_PAGE_SIZE: usize = 50;
+
+pub struct LauncherHostCandidate {
+    id: String,
+    name: String,
+    name_lower: String,
+    endpoint: String,
+    endpoint_lower: String,
+    host_lower: String,
+    folder_path: String,
+    folder_lower: String,
+    env_tag: String,
+    search_blob: String,
+    recent_rank: Option<usize>,
+}
+
+impl LauncherHostCandidate {
+    fn score(&self, query: &str) -> Option<usize> {
+        let weight = if self.name_lower == query {
+            1000
+        } else if self.name_lower.starts_with(query) {
+            800
+        } else if self.host_lower.starts_with(query) || self.endpoint_lower.starts_with(query) {
+            650
+        } else if self.name_lower.contains(query) {
+            500
+        } else if self.host_lower.contains(query) || self.endpoint_lower.contains(query) {
+            450
+        } else if self.folder_lower.contains(query) {
+            350
+        } else if self.env_tag.contains(query) || self.search_blob.contains(query) {
+            200
+        } else {
+            return None;
+        };
+        Some(
+            weight
+                + self
+                    .recent_rank
+                    .map_or(0, |rank| 12usize.saturating_sub(rank)),
+        )
+    }
+}
+
+pub struct LauncherSessionState {
+    pub open: bool,
+    pub category: LauncherCategory,
+    pub raw_query: String,
+    pub host_page_limit: usize,
+    pub restore_focus: Option<WeakFocusHandle>,
+    pub cached_hosts: Vec<LauncherHostCandidate>,
+    cached_groups: Vec<(String, String, usize)>,
+    pub rendered_actions: Rc<[Vec<PaletteAction>]>,
+}
+
+impl Default for LauncherSessionState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            category: LauncherCategory::All,
+            raw_query: String::new(),
+            host_page_limit: LAUNCHER_PAGE_SIZE,
+            restore_focus: None,
+            cached_hosts: Vec::new(),
+            cached_groups: Vec::new(),
+            rendered_actions: Rc::default(),
+        }
+    }
+}
+
+enum LauncherEntry<'a> {
+    Host(&'a LauncherHostCandidate),
+    Snippet(&'a SnippetItem),
+    Action(LucideIcon, SharedString, PaletteAction),
+}
+
+impl LauncherEntry<'_> {
+    fn item_and_action(&self) -> (CommandItem, PaletteAction) {
+        let (icon, label, action) = match self {
+            Self::Host(host) => (
+                LucideIcon::Server,
+                format!(
+                    "{}  ·  {}  ·  {}",
+                    host.name, host.endpoint, host.folder_path
+                )
+                .into(),
+                PaletteAction::ConnectHostTab(host.id.clone()),
+            ),
+            Self::Snippet(snip) => (
+                LucideIcon::Send,
+                format!("发送片段：{}", snip.title).into(),
+                PaletteAction::RunSnippetActive(snip.id.clone()),
+            ),
+            Self::Action(icon, label, action) => (*icon, label.clone(), action.clone()),
+        };
+        (CommandItem::new().icon(icon).label(label), action)
+    }
+}
+
+impl LauncherSessionState {
+    fn cache_hosts(&mut self, tree: &HostTree, keychain: &[KeychainEntry], recent: &[String]) {
+        self.cached_hosts.clear();
+        self.cached_groups.clear();
+        self.collect_hosts(tree, None, "", keychain, recent);
+    }
+
+    fn collect_hosts(
+        &mut self,
+        tree: &HostTree,
+        parent: Option<&str>,
+        path: &str,
+        keychain: &[KeychainEntry],
+        recent: &[String],
+    ) {
+        for node in tree.children_of(parent) {
+            if let Some(cfg) = node.as_host() {
+                let endpoint = cfg.effective_endpoint_label(keychain);
+                let folder_path = if path.is_empty() { "未分组" } else { path };
+                self.cached_hosts.push(LauncherHostCandidate {
+                    id: node.id.clone(),
+                    name: node.name.clone(),
+                    name_lower: node.name.to_lowercase(),
+                    host_lower: format!("{}:{}", cfg.host.to_lowercase(), cfg.port),
+                    endpoint_lower: endpoint.to_lowercase(),
+                    endpoint,
+                    folder_lower: folder_path.to_lowercase(),
+                    folder_path: folder_path.into(),
+                    env_tag: cfg.environment_tag.to_lowercase(),
+                    search_blob: cfg.remark.to_lowercase(),
+                    recent_rank: recent.iter().position(|id| id == &node.id),
+                });
+            } else {
+                let folder = if path.is_empty() {
+                    node.name.clone()
+                } else {
+                    format!("{path} / {}", node.name)
+                };
+                let start = self.cached_hosts.len();
+                let ix = self.cached_groups.len();
+                self.cached_groups
+                    .push((node.id.clone(), folder.clone(), 0));
+                self.collect_hosts(tree, Some(&node.id), &folder, keychain, recent);
+                self.cached_groups[ix].2 = self.cached_hosts.len() - start;
+            }
+        }
+    }
+
+    fn rows<'a>(
+        &'a self,
+        snippets: &'a [SnippetItem],
+        broadcasting: bool,
+    ) -> Vec<(usize, &'static str, LauncherEntry<'a>)> {
+        use LauncherCategory::*;
+        use LauncherEntry::{Action, Host, Snippet};
+        use PaletteAction::*;
+
+        let (category, query) = parse_launcher_query(&self.raw_query, self.category);
+        let query = query.to_lowercase();
+        let total = self.cached_hosts.len();
+        let commands = [
+            (
+                LucideIcon::SquareTerminal,
+                "新建本地终端标签页",
+                NewLocalTab,
+            ),
+            (LucideIcon::Plus, "新建 SSH 主机连接…", NewSshHost),
+            (
+                LucideIcon::FolderOpen,
+                "切换右侧 SFTP 文件管理器",
+                ToggleSftpPanel,
+            ),
+            (
+                LucideIcon::Radio,
+                if broadcasting {
+                    "停止实时多机键盘广播"
+                } else {
+                    "开启全部 SSH 实时键盘广播"
+                },
+                ToggleLiveBroadcastAllSsh,
+            ),
+            (
+                LucideIcon::House,
+                "打开资产库 · 主机",
+                OpenVault(VaultSection::Hosts),
+            ),
+            (LucideIcon::SlidersHorizontal, "打开偏好设置…", OpenSettings),
+            (
+                LucideIcon::Sparkles,
+                "生成新 SSH 密钥对 (Ed25519 / ECDSA / RSA)…",
+                GenerateSshKey,
+            ),
+            (LucideIcon::Code, "新建命令片段…", NewSnippet),
+            (
+                LucideIcon::Check,
+                "自定义选择实时键盘广播目标会话…",
+                ChooseLiveBroadcastSessions,
+            ),
+            (
+                LucideIcon::KeyRound,
+                "打开资产库 · 身份与密钥",
+                OpenVault(VaultSection::Identities),
+            ),
+            (
+                LucideIcon::PanelLeftOpen,
+                "切换左侧快捷抽屉",
+                ToggleLeftSidebar,
+            ),
+        ];
+        let mut rows = Vec::new();
+        let groups = self
+            .cached_groups
+            .iter()
+            .filter(|(_, _, count)| *count >= 2);
+        let grid = |(id, path, count): &(String, String, usize)| {
+            Action(
+                LucideIcon::LayoutGrid,
+                format!("分屏网格打开整组：{path} ({count} 台)").into(),
+                ConnectGroupGrid(id.clone()),
+            )
+        };
+        if query.is_empty() && category == All {
+            let mut commands = commands.into_iter();
+            for (icon, label, action) in commands.by_ref().take(2) {
+                rows.push((0, "快捷开始", Action(icon, label.into(), action)));
+            }
+            let mut recent: Vec<_> = self
+                .cached_hosts
+                .iter()
+                .filter(|h| h.recent_rank.is_some())
+                .collect();
+            recent.sort_by_key(|h| h.recent_rank);
+            rows.extend(recent.into_iter().take(5).map(|h| (0, "最近连接", Host(h))));
+            // Leave room for four headings, the four tools and the browse action.
+            let grid_slots = 18 - rows.len() - 4 - 4 - usize::from(total > 5);
+            rows.extend(
+                groups
+                    .take(3.min(grid_slots))
+                    .map(|g| (0, "常用分组编排", grid(g))),
+            );
+            if total > 5 {
+                rows.push((
+                    0,
+                    "常用分组编排",
+                    Action(
+                        LucideIcon::Server,
+                        format!("浏览全部 {total} 台主机…").into(),
+                        SwitchCategory(Hosts),
+                    ),
+                ));
+            }
+            for (icon, label, action) in commands.take(4) {
+                rows.push((0, "常用工具", Action(icon, label.into(), action)));
+            }
+            return rows;
+        }
+        if query.is_empty() && category == Hosts {
+            let shown = total.min(self.host_page_limit);
+            rows.extend(
+                self.cached_hosts[..shown]
+                    .iter()
+                    .map(|h| (0, "SSH 主机", Host(h))),
+            );
+            if shown < total {
+                rows.push((
+                    0,
+                    "SSH 主机",
+                    Action(
+                        LucideIcon::ChevronDown,
+                        format!("加载更多主机（已显示 {shown} / {total}）…").into(),
+                        LoadMoreHosts,
+                    ),
+                ));
+            }
+            return rows;
+        }
+        let name_score = |text: &str| {
+            let text = text.to_lowercase();
+            if text == query {
+                Some(1000)
+            } else if text.starts_with(&query) {
+                Some(800)
+            } else if text.contains(&query) {
+                Some(500)
+            } else {
+                None
+            }
+        };
+        if matches!(category, All | Hosts) {
+            rows.extend(
+                self.cached_hosts
+                    .iter()
+                    .filter_map(|h| Some((h.score(&query)?, "搜索结果", Host(h)))),
+            );
+        }
+        if matches!(category, All | Snippets) {
+            for snip in snippets {
+                let score = name_score(&snip.title).or_else(|| {
+                    (snip.group.to_lowercase().contains(&query)
+                        || snip.command.to_lowercase().contains(&query))
+                    .then_some(200)
+                });
+                if let Some(score) = score {
+                    rows.push((score, "命令片段", Snippet(snip)));
+                }
+            }
+        }
+        if matches!(category, All | Commands) {
+            for (icon, label, action) in commands {
+                if let Some(score) = name_score(label) {
+                    rows.push((score, "工作区命令", Action(icon, label.into(), action)));
+                }
+            }
+            for group in groups {
+                let score = name_score(&group.1)
+                    .or_else(|| "分屏网格打开整组 grid".contains(&query).then_some(200));
+                if let Some(score) = score {
+                    rows.push((score, "分组编排", grid(group)));
+                }
+            }
+        }
+        if !query.is_empty() {
+            rows.sort_by_key(|(score, _, _)| std::cmp::Reverse(*score));
+            rows.truncate(LAUNCHER_PAGE_SIZE);
+            for (_, heading, _) in &mut rows {
+                *heading = "搜索结果";
+            }
+        }
+        rows
+    }
 }
 
 fn cached_pane_element(pane: &Entity<TerminalPaneView>) -> AnyElement {
@@ -618,6 +987,40 @@ enum ActiveFloatingDrag {
     },
 }
 
+#[derive(Default)]
+pub struct LeftDrawerRuntime {
+    pub open: bool,
+    pub pinned: bool,
+    pub active_popup_count: usize,
+    pub hover_inside: bool,
+    peek_timer: Option<Task<()>>,
+    hide_timer: Option<Task<()>>,
+}
+
+impl LeftDrawerRuntime {
+    pub(super) fn finish_action(&mut self, success: bool) {
+        if success && !self.pinned {
+            self.close();
+        }
+    }
+
+    fn close(&mut self) {
+        self.open = false;
+        self.hover_inside = false;
+        self.active_popup_count = 0;
+        self.peek_timer = None;
+        self.hide_timer = None;
+    }
+}
+
+struct WorkspaceSftpState {
+    ssh_tab: bool,
+    toolbar_visible: bool,
+    open: bool,
+    transfer_count: usize,
+    session: Option<Entity<TerminalSessionEntity>>,
+}
+
 pub struct MicaWorkspace {
     pub paths: AppPaths,
     store: WorkspaceStore,
@@ -638,6 +1041,7 @@ pub struct MicaWorkspace {
     vault_search_input: Entity<InputState>,
     pub vault_host_layout: HostVaultLayout,
     pub vault_host_selection: ListSelection,
+    pub vault_marquee: MarqueeState,
     pub selected_vault_identity_id: Option<String>,
 
     pub sidebar_section: SidebarSection,
@@ -645,7 +1049,8 @@ pub struct MicaWorkspace {
     pub selected_sidebar_id: Option<String>,
     sidebar_search_input: Entity<InputState>,
 
-    pub command_palette_open: bool,
+    pub drawer: LeftDrawerRuntime,
+    pub launcher: LauncherSessionState,
     command_palette_state: Entity<CommandState>,
     toolbar_snippet_query: String,
     toolbar_snippet_search_input: Entity<InputState>,
@@ -658,9 +1063,19 @@ pub struct MicaWorkspace {
     tab_scroll_handle: gpui_kit::ScrollHandle,
     local_shell_counter: usize,
     center_stage_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    left_vault_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    left_launcher_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    drag_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     floating_drag: Option<ActiveFloatingDrag>,
 
     pub sftp_panel: Entity<SftpPanelView>,
+    sftp_queue_open: bool,
+}
+
+impl MarqueeHost for MicaWorkspace {
+    fn marquee_selection(&mut self) -> (&mut MarqueeState, &mut ListSelection) {
+        (&mut self.vault_marquee, &mut self.vault_host_selection)
+    }
 }
 
 impl MicaWorkspace {
@@ -676,9 +1091,7 @@ impl MicaWorkspace {
         let known_hosts = KnownHostsStore::new(&paths.known_hosts_path);
         crate::syntax::SyntaxRegistry::global().reload_from_dir(Some(&paths.syntaxes_dir));
         let theme_pack = ThemeRegistry::global().reload_from_dir(Some(&paths.themes_dir));
-        if theme_pack.reconcile_settings(&mut snap.settings) {
-            let _ = store.save_settings(&snap.settings);
-        }
+        let reconciled_theme = theme_pack.reconcile_settings(&mut snap.settings);
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
@@ -705,6 +1118,15 @@ impl MicaWorkspace {
         })
         .detach();
 
+        cx.on_blur(
+            &sidebar_search_input.focus_handle(cx),
+            window,
+            |ws, window, cx| {
+                ws.schedule_drawer_hide(window, cx);
+            },
+        )
+        .detach();
+
         let toolbar_snippet_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("筛选片段并立即发送..."));
         cx.subscribe_in(
@@ -722,7 +1144,6 @@ impl MicaWorkspace {
         let command_palette_state = cx.new(|cx| CommandState::new(window, cx));
 
         let follow_sftp = snap.settings.follow_sftp_cwd;
-        let show_sftp = snap.settings.show_sftp_panel;
         let init_font_family = snap.settings.font_family.clone();
         let init_font_size = snap.settings.font_size;
         let dl_dir = paths.downloads_dir.clone();
@@ -730,7 +1151,7 @@ impl MicaWorkspace {
         let sftp_panel = cx.new(|_| {
             SftpPanelView::new(
                 follow_sftp,
-                show_sftp,
+                false,
                 init_font_family,
                 init_font_size,
                 dl_dir,
@@ -766,6 +1187,7 @@ impl MicaWorkspace {
                             s.send_command_snippet(&cmd, true, cx);
                         });
                         this.center_mode = WorkspaceCenterMode::Terminals;
+                        this.sync_sftp_state(Some(window), cx);
                         pane.focus_handle(cx).focus(window, cx);
                         cx.notify();
                     }
@@ -773,15 +1195,23 @@ impl MicaWorkspace {
             },
         )
         .detach();
-        cx.observe(&sftp_panel, |_, _, cx| cx.notify()).detach();
+        cx.observe_in(&sftp_panel, window, |this, panel, window, cx| {
+            if this.sftp_queue_open && !panel.read(cx).has_active_or_failed_transfers() {
+                this.sync_sftp_state(Some(window), cx);
+            }
+            cx.notify();
+        })
+        .detach();
         cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active() && this.floating_drag.take().is_some() {
+            if !window.is_window_active() {
+                this.floating_drag = None;
+                this.vault_marquee.cancel();
                 cx.notify();
             }
         })
         .detach();
 
-        Self {
+        let workspace = Self {
             paths,
             store,
             credentials,
@@ -799,12 +1229,14 @@ impl MicaWorkspace {
             vault_search_input,
             vault_host_layout: HostVaultLayout::Grid,
             vault_host_selection: ListSelection::default(),
+            vault_marquee: MarqueeState::default(),
             selected_vault_identity_id: None,
             sidebar_section: SidebarSection::Hosts,
             sidebar_query: String::new(),
             selected_sidebar_id: None,
             sidebar_search_input,
-            command_palette_open: false,
+            drawer: LeftDrawerRuntime::default(),
+            launcher: LauncherSessionState::default(),
             command_palette_state,
             toolbar_snippet_query: String::new(),
             toolbar_snippet_search_input,
@@ -815,9 +1247,17 @@ impl MicaWorkspace {
             tab_scroll_handle: gpui_kit::ScrollHandle::new(),
             local_shell_counter: 0,
             center_stage_bounds: Rc::new(Cell::new(None)),
+            left_vault_bounds: Rc::default(),
+            left_launcher_bounds: Rc::default(),
+            drag_bounds: Rc::default(),
             floating_drag: None,
             sftp_panel,
+            sftp_queue_open: false,
+        };
+        if reconciled_theme {
+            workspace.persist_settings(Some(window), cx);
         }
+        workspace
     }
 
     pub fn tokio_handle(&self) -> tokio::runtime::Handle {
@@ -827,12 +1267,13 @@ impl MicaWorkspace {
     pub fn set_vault_section(&mut self, section: VaultSection, cx: &mut Context<Self>) {
         self.last_vault_section = section;
         self.center_mode = WorkspaceCenterMode::Vault(section);
+        self.sync_sftp_state(None, cx);
         cx.notify();
     }
 
     pub fn toggle_vault_hub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.floating_drag = None;
-        self.command_palette_open = false;
+        self.launcher.open = false;
         match self.center_mode {
             WorkspaceCenterMode::Vault(_) if !self.tabs.is_empty() => {
                 self.center_mode = WorkspaceCenterMode::Terminals;
@@ -844,32 +1285,59 @@ impl MicaWorkspace {
                 self.focus_handle.focus(window, cx);
             }
         }
+        self.sync_sftp_state(Some(window), cx);
         cx.notify();
     }
 
     pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.command_palette_open = true;
-        let state = self.command_palette_state.clone();
-        state.update(cx, |st, cx| {
+        if self.launcher.open {
+            return;
+        }
+        self.launcher = LauncherSessionState {
+            open: true,
+            restore_focus: window.focused(cx).map(|handle| handle.downgrade()),
+            ..Default::default()
+        };
+        self.refresh_launcher_hosts();
+        self.command_palette_state.update(cx, |st, cx| {
             st.set_query("", window, cx);
+            if st.matched_count() > 0 {
+                st.set_selected_index(Some(IndexPath::new(0)), window, cx);
+            }
             st.focus(window, cx);
         });
         cx.notify();
     }
 
     pub fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.command_palette_open {
-            self.command_palette_open = false;
-            self.focus_active_pane(window, cx);
+        if self.launcher.open {
+            self.launcher.open = false;
+            if let Some(handle) = self
+                .launcher
+                .restore_focus
+                .take()
+                .and_then(|weak| weak.upgrade())
+            {
+                handle.focus(window, cx);
+            } else {
+                self.focus_active_pane(window, cx);
+            }
             cx.notify();
         }
     }
 
     pub fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.command_palette_open {
+        if self.launcher.open {
             self.close_command_palette(window, cx);
         } else {
             self.open_command_palette(window, cx);
+        }
+    }
+
+    fn refresh_launcher_hosts(&mut self) {
+        if self.launcher.open {
+            self.launcher
+                .cache_hosts(&self.hosts, &self.keychain, &self.recent_host_ids);
         }
     }
 
@@ -898,25 +1366,95 @@ impl MicaWorkspace {
     }
 
     pub fn toggle_left_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings.show_left_sidebar = !self.settings.show_left_sidebar;
-        let _ = self.store.save_settings(&self.settings);
+        if self.drawer.open {
+            self.drawer.close();
+            self.focus_active_pane(window, cx);
+        } else {
+            self.drawer.peek_timer = None;
+            self.drawer.open = true;
+            self.sidebar_search_input.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn schedule_drawer_hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drawer.hide_timer = None;
+        if !self.drawer.open
+            || self.drawer.pinned
+            || self.drawer.hover_inside
+            || self.drawer.active_popup_count > 0
+        {
+            return;
+        }
+        self.drawer.hide_timer = Some(cx.spawn_in(window, async |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(220))
+                .await;
+            let _ = weak.update_in(cx, |ws, window, cx| {
+                if !ws.drawer.hover_inside
+                    && !ws.drawer.pinned
+                    && ws.drawer.active_popup_count == 0
+                    && !ws.sidebar_search_input.focus_handle(cx).is_focused(window)
+                {
+                    ws.drawer.close();
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    pub(super) fn toggle_drawer_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drawer.pinned = !self.drawer.pinned;
+        self.schedule_drawer_hide(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn drawer_popup_changed(
+        &mut self,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if open {
+            self.drawer.active_popup_count += 1;
+            self.drawer.hide_timer = None;
+        } else if self.drawer.open {
+            self.drawer.active_popup_count = self.drawer.active_popup_count.saturating_sub(1);
+            self.schedule_drawer_hide(window, cx);
+        }
+    }
+
+    pub fn toggle_sftp_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.sftp_state(cx);
+        if state.ssh_tab {
+            self.settings.show_sftp_panel = !state.open;
+            self.persist_settings(Some(window), cx);
+        } else if state.toolbar_visible {
+            self.sftp_queue_open = !state.open;
+        } else {
+            return;
+        }
+        self.sync_sftp_state(Some(window), cx);
         self.focus_active_pane(window, cx);
         cx.notify();
     }
 
-    pub fn toggle_sftp_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings.show_sftp_panel = !self.settings.show_sftp_panel;
-        let visible = self.settings.show_sftp_panel;
-        let _ = self.store.save_settings(&self.settings);
-        self.sftp_panel
-            .update(cx, |p, cx| p.set_panel_visible(visible, window, cx));
-        self.focus_active_pane(window, cx);
-        cx.notify();
+    fn persist_settings(&self, window: Option<&mut Window>, cx: &mut App) {
+        if let Err(err) = self.store.save_settings(&self.settings) {
+            if let Some(window) = window {
+                window.push_notification(
+                    Notification::error(format!("保存偏好设置失败：{err:#}")),
+                    cx,
+                );
+            } else {
+                tracing::error!(error = %err, "保存偏好设置失败");
+            }
+        }
     }
 
     pub fn set_dark_mode(&mut self, dark: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.dark_mode = dark;
-        let _ = self.store.save_settings(&self.settings);
+        self.persist_settings(Some(window), cx);
         apply_workspace_theme(&self.settings, Some(window), cx);
         self.propagate_pane_preferences(cx);
         if !window.has_active_dialog(cx) {
@@ -937,7 +1475,7 @@ impl MicaWorkspace {
             self.settings.light_theme = spec.id;
             self.settings.dark_mode = false;
         }
-        let _ = self.store.save_settings(&self.settings);
+        self.persist_settings(Some(window), cx);
         apply_workspace_theme(&self.settings, Some(window), cx);
         self.propagate_pane_preferences(cx);
         if !window.has_active_dialog(cx) {
@@ -953,7 +1491,7 @@ impl MicaWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.settings.tint_ui_with_theme = enabled;
-        let _ = self.store.save_settings(&self.settings);
+        self.persist_settings(Some(window), cx);
         apply_workspace_theme(&self.settings, Some(window), cx);
         cx.notify();
     }
@@ -961,7 +1499,7 @@ impl MicaWorkspace {
     pub fn reload_custom_themes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pack = ThemeRegistry::global().reload_from_dir(Some(&self.paths.themes_dir));
         if pack.reconcile_settings(&mut self.settings) {
-            let _ = self.store.save_settings(&self.settings);
+            self.persist_settings(Some(window), cx);
         }
         let loaded = pack.loaded_custom_count();
         let failed = pack.custom_entries.len().saturating_sub(loaded);
@@ -1022,7 +1560,7 @@ impl MicaWorkspace {
                                     ws.select_theme(tid, window, cx);
                                 } else {
                                     if pack.reconcile_settings(&mut ws.settings) {
-                                        let _ = ws.store.save_settings(&ws.settings);
+                                        ws.persist_settings(Some(window), cx);
                                     }
                                     apply_workspace_theme(&ws.settings, Some(window), cx);
                                     ws.propagate_pane_preferences(cx);
@@ -1060,7 +1598,7 @@ impl MicaWorkspace {
         match ThemeRegistry::global().remove_custom_file(&self.paths.themes_dir, file_name) {
             Ok(pack) => {
                 if pack.reconcile_settings(&mut self.settings) {
-                    let _ = self.store.save_settings(&self.settings);
+                    self.persist_settings(Some(window), cx);
                 }
                 apply_workspace_theme(&self.settings, Some(window), cx);
                 self.propagate_pane_preferences(cx);
@@ -1079,7 +1617,7 @@ impl MicaWorkspace {
     pub fn adjust_default_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
         self.settings.font_size = (self.settings.font_size + delta).clamp(9.0, 36.0);
         let new_size = self.settings.font_size;
-        let _ = self.store.save_settings(&self.settings);
+        self.persist_settings(None, cx);
         for tab in &self.tabs {
             for pane in tab.panes() {
                 let session = pane.read(cx).session.clone();
@@ -1098,7 +1636,7 @@ impl MicaWorkspace {
         };
         if self.settings.font_family != normalized {
             self.settings.font_family = normalized;
-            let _ = self.store.save_settings(&self.settings);
+            self.persist_settings(None, cx);
             self.propagate_pane_preferences(cx);
             cx.notify();
         }
@@ -1106,7 +1644,7 @@ impl MicaWorkspace {
 
     pub fn set_scrollback_lines(&mut self, lines: usize, cx: &mut Context<Self>) {
         self.settings.scrollback_lines = lines;
-        let _ = self.store.save_settings(&self.settings);
+        self.persist_settings(None, cx);
         self.propagate_pane_preferences(cx);
         cx.notify();
     }
@@ -1128,21 +1666,21 @@ impl MicaWorkspace {
 
     pub fn set_command_blocks(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.settings.command_blocks = enabled;
-        let _ = self.store.save_settings(&self.settings);
+        self.persist_settings(None, cx);
         self.propagate_pane_preferences(cx);
         cx.notify();
     }
 
     pub fn set_semantic_highlighting(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.settings.semantic_highlighting = enabled;
-        let _ = self.store.save_settings(&self.settings);
+        self.persist_settings(None, cx);
         self.propagate_pane_preferences(cx);
         cx.notify();
     }
 
     pub fn set_code_highlighting(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.settings.code_highlighting = enabled;
-        let _ = self.store.save_settings(&self.settings);
+        self.persist_settings(None, cx);
         self.propagate_pane_preferences(cx);
         cx.notify();
     }
@@ -1242,7 +1780,7 @@ impl MicaWorkspace {
 
     pub fn set_overview_markers(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.settings.overview_markers = enabled;
-        let _ = self.store.save_settings(&self.settings);
+        self.persist_settings(None, cx);
         self.propagate_pane_preferences(cx);
         cx.notify();
     }
@@ -1250,31 +1788,36 @@ impl MicaWorkspace {
     pub fn set_follow_sftp_cwd(
         &mut self,
         follow: bool,
-        window: Option<&mut Window>,
+        mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         self.settings.follow_sftp_cwd = follow;
-        let _ = self.store.save_settings(&self.settings);
+        self.persist_settings(window.as_deref_mut(), cx);
         self.sftp_panel.update(cx, |p, cx| {
             p.follow_cwd = follow;
             cx.notify();
         });
-        if follow {
-            self.follow_active_shell_directory(window, cx);
+        if follow && let Some(session) = self.sftp_state(cx).session {
+            session.update(cx, |s, _| {
+                if let Some(dir) = s.remote_cwd() {
+                    s.remember_sftp_directory(dir.to_owned());
+                }
+            });
         }
+        self.sync_sftp_state(window, cx);
         cx.notify();
     }
 
     pub fn set_right_click_action(&mut self, action: RightClickAction, cx: &mut Context<Self>) {
         self.settings.right_click_action = action;
-        let _ = self.store.save_settings(&self.settings);
+        self.persist_settings(None, cx);
         self.propagate_pane_preferences(cx);
         cx.notify();
     }
 
     pub fn set_copy_on_select(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.settings.copy_on_select = enabled;
-        let _ = self.store.save_settings(&self.settings);
+        self.persist_settings(None, cx);
         self.propagate_pane_preferences(cx);
         cx.notify();
     }
@@ -1286,7 +1829,7 @@ impl MicaWorkspace {
         cx: &mut Context<Self>,
     ) -> Option<ShortcutAction> {
         let displaced = self.settings.shortcuts.set(action, chord);
-        let _ = self.store.save_settings(&self.settings);
+        self.persist_settings(None, cx);
         self.propagate_pane_preferences(cx);
         cx.notify();
         displaced
@@ -1294,14 +1837,14 @@ impl MicaWorkspace {
 
     pub fn reset_shortcut(&mut self, action: ShortcutAction, cx: &mut Context<Self>) {
         self.settings.shortcuts.reset_one(action);
-        let _ = self.store.save_settings(&self.settings);
+        self.persist_settings(None, cx);
         self.propagate_pane_preferences(cx);
         cx.notify();
     }
 
     pub fn reset_all_shortcuts(&mut self, cx: &mut Context<Self>) {
         self.settings.shortcuts.reset_all();
-        let _ = self.store.save_settings(&self.settings);
+        self.persist_settings(None, cx);
         self.propagate_pane_preferences(cx);
         cx.notify();
     }
@@ -1332,25 +1875,21 @@ impl MicaWorkspace {
             move |this, session_ent, event, window, cx| match event {
                 SessionEntityEvent::TitleChanged(_) => {
                     if this.is_active_session(session_ent, cx) {
-                        this.sync_sftp_binding(Some(window), cx);
+                        this.sync_sftp_state(Some(window), cx);
                     }
                     cx.notify();
                 }
                 SessionEntityEvent::PhaseChanged => {
                     this.reconcile_broadcast_targets(cx);
                     if this.is_active_session(session_ent, cx) {
-                        this.sync_sftp_binding(Some(window), cx);
+                        this.sync_sftp_state(Some(window), cx);
                     }
                     this.sync_all_tabs_pane_states(cx);
                     cx.notify();
                 }
                 SessionEntityEvent::RemoteCwdChanged => {
                     if this.is_active_session(session_ent, cx) {
-                        if this.settings.follow_sftp_cwd {
-                            this.follow_active_shell_directory(Some(window), cx);
-                        } else if this.sftp_panel.read(cx).current_path().is_empty() {
-                            this.sync_sftp_binding(Some(window), cx);
-                        }
+                        this.sync_sftp_state(Some(window), cx);
                     }
                 }
             },
@@ -1516,6 +2055,7 @@ impl MicaWorkspace {
         let count = bindings.len();
         self.broadcast_targets = Some(bindings);
         self.center_mode = WorkspaceCenterMode::Terminals;
+        self.sync_sftp_state(Some(window), cx);
         self.sync_all_tabs_pane_states(cx);
         self.focus_active_pane(window, cx);
         window.push_notification(
@@ -1559,6 +2099,7 @@ impl MicaWorkspace {
                         .collect();
                     this.broadcast_targets = (!bindings.is_empty()).then_some(bindings);
                     this.center_mode = WorkspaceCenterMode::Terminals;
+                    this.sync_sftp_state(Some(window), cx);
                     this.sync_all_tabs_pane_states(cx);
                     this.focus_active_pane(window, cx);
                     cx.notify();
@@ -1652,7 +2193,7 @@ impl MicaWorkspace {
         }
         if changed {
             self.sync_all_tabs_pane_states(cx);
-            self.sync_sftp_binding(window, cx);
+            self.sync_sftp_state(window, cx);
             cx.notify();
         }
     }
@@ -1685,7 +2226,7 @@ impl MicaWorkspace {
         tab.active_pane = pane.clone();
         pane.focus_handle(cx).focus(window, cx);
         self.sync_all_tabs_pane_states(cx);
-        self.sync_sftp_binding(Some(window), cx);
+        self.sync_sftp_state(Some(window), cx);
         cx.notify();
     }
 
@@ -1741,7 +2282,7 @@ impl MicaWorkspace {
 
         pane.focus_handle(cx).focus(window, cx);
         self.sync_all_tabs_pane_states(cx);
-        self.sync_sftp_binding(Some(window), cx);
+        self.sync_sftp_state(Some(window), cx);
         cx.notify();
     }
 
@@ -1836,7 +2377,7 @@ impl MicaWorkspace {
             start_rect,
         });
         self.sync_all_tabs_pane_states(cx);
-        self.sync_sftp_binding(Some(window), cx);
+        self.sync_sftp_state(Some(window), cx);
         cx.notify();
     }
 
@@ -1947,13 +2488,13 @@ impl MicaWorkspace {
         }
         self.reconcile_broadcast_targets(cx);
         self.sync_all_tabs_pane_states(cx);
-        self.sync_sftp_binding(Some(window), cx);
+        self.sync_sftp_state(Some(window), cx);
         cx.notify();
     }
 
     pub fn open_local_shell_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.floating_drag = None;
-        self.command_palette_open = false;
+        self.launcher.open = false;
         self.local_shell_counter += 1;
         let title = format!("本地终端 {}", self.local_shell_counter);
         tracing::info!(title = %title, "打开新建本地终端标签页");
@@ -1970,7 +2511,7 @@ impl MicaWorkspace {
         self.active_tab_id = Some(tab_id);
         self.center_mode = WorkspaceCenterMode::Terminals;
         self.sync_all_tabs_pane_states(cx);
-        self.sync_sftp_binding(Some(window), cx);
+        self.sync_sftp_state(Some(window), cx);
         self.scroll_active_tab_into_view();
         focus.focus(window, cx);
         cx.notify();
@@ -2013,11 +2554,11 @@ impl MicaWorkspace {
         host_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         self.floating_drag = None;
-        self.command_palette_open = false;
+        self.launcher.open = false;
         let Some(pane) = self.spawn_ssh_pane_for_host(host_id, window, cx) else {
-            return;
+            return false;
         };
         let focus = pane.focus_handle(cx);
         let tab_id = uuid::Uuid::new_v4().to_string();
@@ -2025,10 +2566,11 @@ impl MicaWorkspace {
         self.active_tab_id = Some(tab_id);
         self.center_mode = WorkspaceCenterMode::Terminals;
         self.sync_all_tabs_pane_states(cx);
-        self.sync_sftp_binding(Some(window), cx);
+        self.sync_sftp_state(Some(window), cx);
         self.scroll_active_tab_into_view();
         focus.focus(window, cx);
         cx.notify();
+        true
     }
 
     pub fn connect_hosts_in_tabs(
@@ -2036,13 +2578,13 @@ impl MicaWorkspace {
         node_ids: &[String],
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let host_ids = self.hosts.expand_host_ids(node_ids);
         if host_ids.is_empty() {
-            return;
+            return false;
         }
         self.floating_drag = None;
-        self.command_palette_open = false;
+        self.launcher.open = false;
         let mut last_focus = None;
         for hid in &host_ids {
             if let Some(pane) = self.spawn_ssh_pane_for_host(hid, window, cx) {
@@ -2055,11 +2597,13 @@ impl MicaWorkspace {
         if let Some(focus) = last_focus {
             self.center_mode = WorkspaceCenterMode::Terminals;
             self.sync_all_tabs_pane_states(cx);
-            self.sync_sftp_binding(Some(window), cx);
+            self.sync_sftp_state(Some(window), cx);
             self.scroll_active_tab_into_view();
             focus.focus(window, cx);
             cx.notify();
+            return true;
         }
+        false
     }
 
     pub fn connect_hosts_in_grid(
@@ -2067,13 +2611,13 @@ impl MicaWorkspace {
         node_ids: &[String],
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let host_ids = self.hosts.expand_host_ids(node_ids);
         if host_ids.is_empty() {
-            return;
+            return false;
         }
         self.floating_drag = None;
-        self.command_palette_open = false;
+        self.launcher.open = false;
         let mut panes = Vec::with_capacity(host_ids.len());
         for hid in &host_ids {
             if let Some(pane) = self.spawn_ssh_pane_for_host(hid, window, cx) {
@@ -2081,7 +2625,7 @@ impl MicaWorkspace {
             }
         }
         if panes.is_empty() {
-            return;
+            return false;
         }
         let mut first_new_tab_id = None;
         let mut first_focus = None;
@@ -2103,13 +2647,15 @@ impl MicaWorkspace {
             self.active_tab_id = Some(tid);
             self.center_mode = WorkspaceCenterMode::Terminals;
             self.sync_all_tabs_pane_states(cx);
-            self.sync_sftp_binding(Some(window), cx);
+            self.sync_sftp_state(Some(window), cx);
             self.scroll_active_tab_into_view();
             if let Some(focus) = first_focus {
                 focus.focus(window, cx);
             }
             cx.notify();
+            return true;
         }
+        false
     }
 
     pub fn connect_host_in_split(
@@ -2118,10 +2664,9 @@ impl MicaWorkspace {
         horizontal: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some(target_pane) = self.active_tab().and_then(WorkspaceTab::active_pane) else {
-            self.connect_host_in_new_tab(host_id, window, cx);
-            return;
+            return self.connect_host_in_new_tab(host_id, window, cx);
         };
         if self
             .active_tab()
@@ -2131,12 +2676,11 @@ impl MicaWorkspace {
                 Notification::info(format!("单个标签页最多支持 {MAX_PANES_PER_TAB} 个分屏面板")),
                 cx,
             );
-            return;
+            return false;
         }
         let Some(pane) = self.spawn_ssh_pane_for_host(host_id, window, cx) else {
-            return;
+            return false;
         };
-        self.center_mode = WorkspaceCenterMode::Terminals;
         self.attach_split_to_target(
             &target_pane,
             pane,
@@ -2147,7 +2691,7 @@ impl MicaWorkspace {
             },
             window,
             cx,
-        );
+        )
     }
 
     pub fn split_active_tab(
@@ -2209,7 +2753,7 @@ impl MicaWorkspace {
         axis: TabSplitAxis,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         self.floating_drag = None;
         let focus = new_pane.focus_handle(cx);
         let Some(tab) = self
@@ -2217,7 +2761,7 @@ impl MicaWorkspace {
             .iter_mut()
             .find(|t| t.panes().contains(target_pane))
         else {
-            return;
+            return false;
         };
         let tab_id = tab.id.clone();
         tab.maximized_pane = None;
@@ -2229,15 +2773,16 @@ impl MicaWorkspace {
             .root
             .split_target(target_pane, axis, new_pane.clone(), false, cx)
         {
-            return;
+            return false;
         }
         tab.active_pane = new_pane;
         self.active_tab_id = Some(tab_id);
         self.center_mode = WorkspaceCenterMode::Terminals;
         self.sync_all_tabs_pane_states(cx);
-        self.sync_sftp_binding(Some(window), cx);
+        self.sync_sftp_state(Some(window), cx);
         focus.focus(window, cx);
         cx.notify();
+        true
     }
 
     fn active_tab(&self) -> Option<&WorkspaceTab> {
@@ -2259,6 +2804,18 @@ impl MicaWorkspace {
         &self.tab_scroll_handle
     }
 
+    pub fn left_vault_btn_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.left_vault_bounds.get()
+    }
+
+    pub fn left_launcher_btn_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.left_launcher_bounds.get()
+    }
+
+    pub fn titlebar_drag_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.drag_bounds.get()
+    }
+
     fn scroll_active_tab_into_view(&self) {
         if let Some(ix) = self
             .tabs
@@ -2271,34 +2828,40 @@ impl MicaWorkspace {
 
     pub fn select_tab(&mut self, tab_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.floating_drag = None;
-        self.command_palette_open = false;
+        self.launcher.open = false;
         self.active_tab_id = Some(tab_id.to_string());
         self.center_mode = WorkspaceCenterMode::Terminals;
         self.sync_all_tabs_pane_states(cx);
         self.focus_active_pane(window, cx);
-        self.sync_sftp_binding(Some(window), cx);
+        self.sync_sftp_state(Some(window), cx);
         self.scroll_active_tab_into_view();
         cx.notify();
     }
 
     pub fn close_tab(&mut self, tab_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.floating_drag = None;
         let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
             return;
         };
+        let closing_active = self.active_tab_id.as_deref() == Some(tab_id);
         self.tabs.remove(idx);
-        if self.tabs.is_empty() {
-            self.active_tab_id = None;
-            self.center_mode = WorkspaceCenterMode::Vault(self.last_vault_section);
-            self.focus_handle.focus(window, cx);
-        } else if self.active_tab_id.as_deref() == Some(tab_id) {
-            let next_idx = idx.min(self.tabs.len() - 1);
-            self.active_tab_id = Some(self.tabs[next_idx].id.clone());
-        }
         self.reconcile_broadcast_targets(cx);
+        if closing_active {
+            self.floating_drag = None;
+            self.active_tab_id = self
+                .tabs
+                .get(idx)
+                .or_else(|| self.tabs.last())
+                .map(|t| t.id.clone());
+            let was_in_terminals = self.center_mode == WorkspaceCenterMode::Terminals;
+            if self.tabs.is_empty() {
+                self.center_mode = WorkspaceCenterMode::Vault(self.last_vault_section);
+            }
+            if was_in_terminals {
+                self.focus_active_pane(window, cx);
+            }
+            self.sync_sftp_state(Some(window), cx);
+        }
         self.sync_all_tabs_pane_states(cx);
-        self.focus_active_pane(window, cx);
-        self.sync_sftp_binding(Some(window), cx);
         self.scroll_active_tab_into_view();
         cx.notify();
     }
@@ -2315,7 +2878,7 @@ impl MicaWorkspace {
         self.reconcile_broadcast_targets(cx);
         self.sync_all_tabs_pane_states(cx);
         self.focus_active_pane(window, cx);
-        self.sync_sftp_binding(Some(window), cx);
+        self.sync_sftp_state(Some(window), cx);
         self.scroll_active_tab_into_view();
         cx.notify();
     }
@@ -2348,7 +2911,7 @@ impl MicaWorkspace {
                 self.active_tab_id = Some(new_id);
                 self.center_mode = WorkspaceCenterMode::Terminals;
                 self.sync_all_tabs_pane_states(cx);
-                self.sync_sftp_binding(Some(window), cx);
+                self.sync_sftp_state(Some(window), cx);
                 self.scroll_active_tab_into_view();
                 focus.focus(window, cx);
                 cx.notify();
@@ -2356,58 +2919,73 @@ impl MicaWorkspace {
         }
     }
 
-    fn sync_sftp_binding(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        let target = self
-            .active_tab()
-            .and_then(WorkspaceTab::active_pane)
-            .and_then(|p| {
-                let s = p.read(cx).session.read(cx);
-                let service = s.sftp_service()?;
-                // Do not bail on `None` dir: empty `dir` triggers lazy `resolve_initial_dir()` in SftpPanelView
-                let dir = s
-                    .sftp_directory(self.settings.follow_sftp_cwd)
-                    .unwrap_or("")
-                    .to_owned();
-                Some((
-                    service,
-                    SftpTarget {
-                        binding: SftpBindingKey {
-                            session_id: s.id.clone(),
-                            conn_epoch: s.conn_epoch,
-                        },
-                        session_label: s.tab_title(),
-                        dir,
-                    },
-                ))
-            });
-        self.sftp_panel
-            .update(cx, |p, cx| p.bind_session(target, window, cx));
+    fn active_tab_has_ssh(&self, cx: &App) -> bool {
+        self.active_tab().is_some_and(|tab| {
+            tab.panes()
+                .iter()
+                .any(|pane| pane.read(cx).session.read(cx).is_ssh())
+        })
     }
 
-    fn follow_active_shell_directory(&self, window: Option<&mut Window>, cx: &mut Context<Self>) {
-        let Some(pane) = self.active_tab().and_then(WorkspaceTab::active_pane) else {
-            return;
-        };
-        let Some(dir) = pane
-            .read(cx)
-            .session
-            .read(cx)
-            .remote_cwd()
-            .map(str::to_owned)
-        else {
-            return;
-        };
-        self.sftp_panel.update(cx, |p, cx| {
-            if p.current_path() != dir {
-                p.navigate_to(dir, window, cx);
-            }
+    fn sftp_state(&self, cx: &App) -> WorkspaceSftpState {
+        let ssh_tab =
+            self.center_mode == WorkspaceCenterMode::Terminals && self.active_tab_has_ssh(cx);
+        let transfer_count = self.sftp_panel.read(cx).active_or_failed_transfer_count();
+        let session = self
+            .active_tab()
+            .filter(|_| ssh_tab)
+            .map(|tab| tab.active_pane.read(cx).session.clone());
+        WorkspaceSftpState {
+            ssh_tab,
+            toolbar_visible: ssh_tab || transfer_count > 0,
+            open: if ssh_tab {
+                self.settings.show_sftp_panel
+            } else {
+                self.sftp_queue_open && transfer_count > 0
+            },
+            transfer_count,
+            session,
+        }
+    }
+
+    pub fn effective_sftp_panel_open(&self, cx: &App) -> bool {
+        self.sftp_state(cx).open
+    }
+
+    fn sync_sftp_state(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        if self.center_mode != WorkspaceCenterMode::Vault(VaultSection::Hosts) {
+            self.vault_marquee.cancel();
+        }
+        let state = self.sftp_state(cx);
+        if state.ssh_tab || !state.toolbar_visible {
+            self.sftp_queue_open = false;
+        }
+        let binding = state.session.and_then(|session| {
+            let s = session.read(cx);
+            Some((
+                s.sftp_service()?,
+                SftpTarget {
+                    binding: SftpBindingKey {
+                        session_id: s.id.clone(),
+                        conn_epoch: s.conn_epoch,
+                    },
+                    session_label: s.tab_title(),
+                    dir: s
+                        .sftp_directory(self.settings.follow_sftp_cwd)
+                        .unwrap_or("")
+                        .to_owned(),
+                },
+            ))
         });
+        self.sftp_panel
+            .update(cx, |p, cx| p.sync_session(state.open, binding, window, cx));
     }
 
     fn record_recent_host(&mut self, host_id: &str) {
         self.recent_host_ids.retain(|id| id != host_id);
         self.recent_host_ids.insert(0, host_id.to_string());
         self.recent_host_ids.truncate(12);
+        self.refresh_launcher_hosts();
         let _ = self.store.save_recent_hosts(&self.recent_host_ids);
     }
 
@@ -2437,6 +3015,7 @@ impl MicaWorkspace {
                 ws.update(cx, |this, cx| {
                     this.hosts
                         .upsert(HostNode::new_folder(name, parent_id.clone()));
+                    this.refresh_launcher_hosts();
                     let _ = this.store.save_hosts(&this.hosts);
                     cx.notify();
                 });
@@ -2465,6 +3044,7 @@ impl MicaWorkspace {
             move |new_name, _, cx| {
                 ws.update(cx, |this, cx| {
                     if this.hosts.rename_node(&fid, new_name) {
+                        this.refresh_launcher_hosts();
                         let _ = this.store.save_hosts(&this.hosts);
                         cx.notify();
                     }
@@ -2541,6 +3121,7 @@ impl MicaWorkspace {
             return false;
         }
         self.hosts.upsert(node);
+        self.refresh_launcher_hosts();
         let _ = self.store.save_hosts(&self.hosts);
         cx.notify();
         true
@@ -2564,6 +3145,7 @@ impl MicaWorkspace {
                 .put_payload(&host_secret_key(&copy_node.id), &sec);
         }
         self.hosts.upsert(copy_node);
+        self.refresh_launcher_hosts();
         let _ = self.store.save_hosts(&self.hosts);
         cx.notify();
     }
@@ -2630,6 +3212,7 @@ impl MicaWorkspace {
                         }
                     }
                     this.vault_host_selection.clear();
+                    this.refresh_launcher_hosts();
                     let _ = this.store.save_hosts(&this.hosts);
                     let _ = this.store.save_recent_hosts(&this.recent_host_ids);
                     cx.notify();
@@ -2646,6 +3229,7 @@ impl MicaWorkspace {
         }
         let existing_ids: Vec<String> = self.hosts.hosts().into_iter().map(|h| h.id.clone()).collect();
         self.vault_host_selection.retain_existing(&existing_ids);
+        self.refresh_launcher_hosts();
         let _ = self.store.save_hosts(&self.hosts);
         let _ = self.store.save_recent_hosts(&self.recent_host_ids);
         cx.notify();
@@ -2747,6 +3331,7 @@ impl MicaWorkspace {
         if self.selected_vault_identity_id.is_none() {
             self.selected_vault_identity_id = Some(saved_id);
         }
+        self.refresh_launcher_hosts();
         let _ = self.store.save_keychain(&self.keychain);
         cx.notify();
         true
@@ -2805,6 +3390,7 @@ impl MicaWorkspace {
             self.selected_vault_identity_id = self.keychain.first().map(|k| k.id.clone());
         }
         let _ = self.credentials.delete(&keychain_secret_key(keychain_id));
+        self.refresh_launcher_hosts();
         let _ = self.store.save_keychain(&self.keychain);
         cx.notify();
     }
@@ -3191,6 +3777,17 @@ impl MicaWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.send_snippet_to_scope(snippet_id, scope, false, window, cx);
+    }
+
+    pub(super) fn send_snippet_to_scope(
+        &mut self,
+        snippet_id: &str,
+        scope: SnippetTargetScope,
+        from_drawer: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(snip) = self.snippets.iter().find(|s| s.id == snippet_id).cloned() else {
             return;
         };
@@ -3208,7 +3805,9 @@ impl MicaWorkspace {
                     window.push_notification(Notification::info("当前终端会话尚未连接就绪"), cx);
                     return;
                 }
+                self.drawer.finish_action(from_drawer);
                 self.center_mode = WorkspaceCenterMode::Terminals;
+                self.sync_sftp_state(Some(window), cx);
                 self.focus_active_pane(window, cx);
                 cx.notify();
             }
@@ -3232,7 +3831,9 @@ impl MicaWorkspace {
                         sent_cnt += 1;
                     }
                 }
+                self.drawer.finish_action(from_drawer && sent_cnt > 0);
                 self.center_mode = WorkspaceCenterMode::Terminals;
+                self.sync_sftp_state(Some(window), cx);
                 self.focus_active_pane(window, cx);
                 window.push_notification(
                     Notification::success(format!("已发送片段 `{}` 到本标签 {sent_cnt} 个 SSH 分屏", snip.title)),
@@ -3257,7 +3858,9 @@ impl MicaWorkspace {
                         sent_cnt += 1;
                     }
                 }
+                self.drawer.finish_action(from_drawer && sent_cnt > 0);
                 self.center_mode = WorkspaceCenterMode::Terminals;
+                self.sync_sftp_state(Some(window), cx);
                 self.focus_active_pane(window, cx);
                 window.push_notification(
                     Notification::success(format!(
@@ -3307,7 +3910,9 @@ impl MicaWorkspace {
                                     }
                                 }
                             }
+                            this.drawer.finish_action(from_drawer && sent_cnt > 0);
                             this.center_mode = WorkspaceCenterMode::Terminals;
+                            this.sync_sftp_state(Some(window), cx);
                             this.focus_active_pane(window, cx);
                             window.push_notification(
                                 Notification::success(format!(
@@ -3355,27 +3960,92 @@ impl MicaWorkspace {
             .collect()
     }
 
+    fn switch_launcher_category(
+        &mut self,
+        category: LauncherCategory,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (_, query) = parse_launcher_query(&self.launcher.raw_query, self.launcher.category);
+        let query = query.to_owned();
+        self.launcher.category = category;
+        self.launcher.raw_query = query.clone();
+        self.launcher.host_page_limit = LAUNCHER_PAGE_SIZE;
+        self.command_palette_state.update(cx, |state, cx| {
+            state.set_query(query, window, cx);
+            if state.matched_count() > 0 {
+                state.set_selected_index(Some(IndexPath::new(0)), window, cx);
+            }
+            state.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn cycle_launcher_category(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (current, _) = parse_launcher_query(&self.launcher.raw_query, self.launcher.category);
+        let categories = LauncherCategory::ORDER;
+        let i = current as usize;
+        let step = if forward { 1 } else { categories.len() - 1 };
+        self.switch_launcher_category(categories[(i + step) % categories.len()], window, cx);
+    }
+
+    fn confirm_launcher_split(
+        &mut self,
+        horizontal: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ix) = self.command_palette_state.read(cx).selected_index()
+            && let Some(PaletteAction::ConnectHostTab(host)) = self
+                .launcher
+                .rendered_actions
+                .get(ix.section)
+                .and_then(|section| section.get(ix.row))
+                .cloned()
+        {
+            self.close_command_palette(window, cx);
+            self.connect_host_in_split(&host, horizontal, window, cx);
+        }
+    }
+
     fn execute_palette_action(
         &mut self,
         action: PaletteAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.command_palette_open = false;
+        if !matches!(
+            action,
+            PaletteAction::SwitchCategory(_) | PaletteAction::LoadMoreHosts
+        ) {
+            self.close_command_palette(window, cx);
+        }
         match action {
-            PaletteAction::ConnectHostTab(hid) => self.connect_host_in_new_tab(&hid, window, cx),
-            PaletteAction::ConnectHostSplitH(hid) => {
-                self.connect_host_in_split(&hid, true, window, cx)
+            PaletteAction::SwitchCategory(category) => {
+                self.switch_launcher_category(category, window, cx);
+            }
+            PaletteAction::LoadMoreHosts => {
+                let next_row = self.launcher.host_page_limit;
+                self.launcher.host_page_limit += LAUNCHER_PAGE_SIZE;
+                // The old “load more” row becomes the first host of the next page.
+                self.command_palette_state.update(cx, |st, cx| {
+                    st.set_selected_index(Some(IndexPath::new(next_row)), window, cx);
+                    st.focus(window, cx);
+                });
+            }
+            PaletteAction::ConnectHostTab(hid) => {
+                self.connect_host_in_new_tab(&hid, window, cx);
             }
             PaletteAction::ConnectGroupGrid(fid) => {
-                let ids = self.hosts.expand_host_ids(std::slice::from_ref(&fid));
-                self.connect_hosts_in_grid(&ids, window, cx);
+                self.connect_hosts_in_grid(&[fid], window, cx);
             }
             PaletteAction::RunSnippetActive(sid) => {
                 self.run_snippet_to_scope(&sid, SnippetTargetScope::ActivePane, window, cx)
-            }
-            PaletteAction::RunSnippetAllSsh(sid) => {
-                self.run_snippet_to_scope(&sid, SnippetTargetScope::AllConnectedSsh, window, cx)
             }
             PaletteAction::OpenVault(sec) => {
                 self.set_vault_section(sec, cx);
@@ -3407,212 +4077,144 @@ impl MicaWorkspace {
     }
 
     #[inline(never)]
-    fn render_command_palette_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.command_palette_open {
+    fn render_command_palette_overlay(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.launcher.open {
             return None;
         }
-        let mut groups: Vec<(String, Vec<(CommandItem, PaletteAction)>)> = Vec::new();
-
-        // 1. Recent SSH Hosts
-        let mut recent_items = Vec::new();
-        for rid in self.recent_host_ids.iter().take(5) {
-            if let Some(node) = self.hosts.get(rid)
-                && let Some(cfg) = node.as_host()
-            {
-                let endpoint = cfg.effective_endpoint_label(&self.keychain);
-                recent_items.push((
-                    CommandItem::new()
-                        .icon(LucideIcon::Server)
-                        .label(format!("{}  ·  {endpoint}", node.name))
-                        .keywords([node.name.clone(), cfg.host.clone(), endpoint]),
-                    PaletteAction::ConnectHostTab(node.id.clone()),
-                ));
-            }
-        }
-        if !recent_items.is_empty() {
-            groups.push(("最近连接主机".to_string(), recent_items));
-        }
-
-        // 2. All Hosts + Folder Grid Actions
-        let mut host_items = Vec::new();
-        for (fid, fpath) in self.hosts.folders() {
-            let count = self.hosts.expand_host_ids(std::slice::from_ref(&fid)).len();
-            if count >= 2 {
-                host_items.push((
-                    CommandItem::new()
-                        .icon(LucideIcon::LayoutGrid)
-                        .label(format!("分屏网格打开整组：{fpath} ({count} 台)"))
-                        .keywords([fpath, "grid".into(), "分屏".into()]),
-                    PaletteAction::ConnectGroupGrid(fid),
-                ));
-            }
-        }
-        for node in self.hosts.hosts() {
-            if let Some(cfg) = node.as_host() {
-                let endpoint = cfg.effective_endpoint_label(&self.keychain);
-                host_items.push((
-                    CommandItem::new()
-                        .icon(LucideIcon::Terminal)
-                        .label(format!("连接 {}  ·  {endpoint}", node.name))
-                        .keywords([
-                            node.name.clone(),
-                            cfg.host.clone(),
-                            cfg.environment_tag.clone(),
-                            cfg.remark.clone(),
-                        ]),
-                    PaletteAction::ConnectHostTab(node.id.clone()),
-                ));
-                if !self.tabs.is_empty() {
-                    host_items.push((
-                        CommandItem::new()
-                            .icon(LucideIcon::Columns2)
-                            .label(format!("分屏连接 {}  ·  {endpoint}", node.name))
-                            .keywords([node.name.clone(), "split".into(), "分屏".into()]),
-                        PaletteAction::ConnectHostSplitH(node.id.clone()),
-                    ));
-                }
-            }
-        }
-        if !host_items.is_empty() {
-            groups.push(("SSH 主机与分组编排".to_string(), host_items));
-        }
-
-        // 3. Snippets
-        let all_ssh_cnt = self.connected_ssh_sessions_all(cx).len();
-        let mut snip_items = Vec::new();
-        for snip in &self.snippets {
-            if !self.tabs.is_empty() {
-                snip_items.push((
-                    CommandItem::new()
-                        .icon(LucideIcon::Send)
-                        .label(format!("发送片段：{}", snip.title))
-                        .keywords([snip.title.clone(), snip.group.clone(), snip.command.clone()]),
-                    PaletteAction::RunSnippetActive(snip.id.clone()),
-                ));
-            }
-            if all_ssh_cnt > 0 {
-                snip_items.push((
-                    CommandItem::new()
-                        .icon(LucideIcon::Radio)
-                        .label(format!("广播片段到全部 SSH ({all_ssh_cnt} 台)：{}", snip.title))
-                        .keywords([snip.title.clone(), "broadcast".into(), "广播".into()]),
-                    PaletteAction::RunSnippetAllSsh(snip.id.clone()),
-                ));
-            }
-        }
-        if !snip_items.is_empty() {
-            groups.push(("命令片段".to_string(), snip_items));
-        }
-
-        // 4. Workspace & Key Studio Commands
-        let bcast_active = self.broadcast_targets.is_some();
-        let ws_cmds = vec![
-            (
-                CommandItem::new()
-                    .icon(LucideIcon::SquareTerminal)
-                    .label("新建本地终端标签页"),
-                PaletteAction::NewLocalTab,
-            ),
-            (
-                CommandItem::new()
-                    .icon(LucideIcon::Plus)
-                    .label("新建 SSH 主机连接…"),
-                PaletteAction::NewSshHost,
-            ),
-            (
-                CommandItem::new()
-                    .icon(LucideIcon::Sparkles)
-                    .label("生成新 SSH 密钥对 (Ed25519 / ECDSA / RSA)…"),
-                PaletteAction::GenerateSshKey,
-            ),
-            (
-                CommandItem::new()
-                    .icon(LucideIcon::Code)
-                    .label("新建命令片段…"),
-                PaletteAction::NewSnippet,
-            ),
-            (
-                CommandItem::new()
-                    .icon(LucideIcon::Radio)
-                    .label(if bcast_active {
-                        "停止实时多机键盘广播".to_string()
-                    } else {
-                        format!("开启全部 SSH 实时键盘广播 ({all_ssh_cnt} 台)")
-                    }),
-                PaletteAction::ToggleLiveBroadcastAllSsh,
-            ),
-            (
-                CommandItem::new()
-                    .icon(LucideIcon::Check)
-                    .label("自定义选择实时键盘广播目标会话…"),
-                PaletteAction::ChooseLiveBroadcastSessions,
-            ),
-            (
-                CommandItem::new()
-                    .icon(LucideIcon::House)
-                    .label("打开资产库 · 主机"),
-                PaletteAction::OpenVault(VaultSection::Hosts),
-            ),
-            (
-                CommandItem::new()
-                    .icon(LucideIcon::KeyRound)
-                    .label("打开资产库 · 身份与密钥"),
-                PaletteAction::OpenVault(VaultSection::Identities),
-            ),
-            (
-                CommandItem::new()
-                    .icon(LucideIcon::PanelRightOpen)
-                    .label("切换右侧 SFTP 文件管理器"),
-                PaletteAction::ToggleSftpPanel,
-            ),
-            (
-                CommandItem::new()
-                    .icon(LucideIcon::PanelLeftOpen)
-                    .label("切换左侧紧凑资产栏"),
-                PaletteAction::ToggleLeftSidebar,
-            ),
-            (
-                CommandItem::new()
-                    .icon(LucideIcon::SlidersHorizontal)
-                    .label("打开偏好设置…"),
-                PaletteAction::OpenSettings,
-            ),
-        ];
-        groups.push(("工作区与密钥工具".to_string(), ws_cmds));
-
-        let mut action_matrix: Vec<Vec<PaletteAction>> = Vec::with_capacity(groups.len());
+        let (category, _) = parse_launcher_query(&self.launcher.raw_query, self.launcher.category);
+        let host_count = self.launcher.cached_hosts.len();
+        let snippet_count = self.snippets.len();
         let mut cmd = Command::new(&self.command_palette_state)
-            .placeholder("输入主机名、IP、片段名或操作（回车立即执行，Esc 关闭）...")
-            .highlight_matches(true)
+            .bordered(false)
+            .filterable(false)
+            .placeholder("搜索主机、端点或分组，输入 @ 查主机、/ 查片段、> 查命令…")
             .max_h(px(360.0));
-
-        for (heading, entries) in groups {
-            let mut grp = CommandGroup::new().label(heading);
-            let mut acts = Vec::with_capacity(entries.len());
-            for (item, act) in entries {
-                grp = grp.item(item);
-                acts.push(act);
-            }
-            cmd = cmd.group(grp);
-            action_matrix.push(acts);
+        let rows = self
+            .launcher
+            .rows(&self.snippets, self.broadcast_targets.is_some());
+        let mut actions = Vec::new();
+        for group in rows.chunk_by(|a, b| a.1 == b.1) {
+            let (items, section): (Vec<_>, Vec<_>) = group
+                .iter()
+                .map(|(_, _, entry)| entry.item_and_action())
+                .unzip();
+            cmd = cmd.group(CommandGroup::new().label(group[0].1).items(items));
+            actions.push(section);
         }
-
-        let ws_confirm = cx.entity();
-        let ws_cancel = cx.entity();
-        let ws_backdrop = cx.entity();
+        self.launcher.rendered_actions = actions.into();
+        let confirm_actions = self.launcher.rendered_actions.clone();
+        let footer_actions = confirm_actions.clone();
+        let weak = cx.weak_entity();
+        let ws_header = weak.clone();
+        let ws_footer = weak.clone();
+        let ws_query = weak.clone();
+        let ws_confirm = weak.clone();
+        let ws_cancel = weak.clone();
 
         cmd = cmd
-            .on_confirm(move |ix: IndexPath, window, cx| {
-                if let Some(action) = action_matrix
-                    .get(ix.section)
-                    .and_then(|sec| sec.get(ix.row))
-                    .cloned()
-                {
-                    ws_confirm.update(cx, |ws, cx| ws.execute_palette_action(action, window, cx));
+            .header(move |_, _, _| {
+                let mut header = h_flex().px_2().py_1().gap_1().items_center();
+                for (i, cat) in LauncherCategory::ORDER.into_iter().enumerate() {
+                    let label = match cat {
+                        LauncherCategory::All => "全部".into(),
+                        LauncherCategory::Hosts => format!("主机 ({host_count})"),
+                        LauncherCategory::Snippets => format!("片段 ({snippet_count})"),
+                        LauncherCategory::Commands => "命令".into(),
+                    };
+                    let ws = ws_header.clone();
+                    header = header.child(
+                        Button::new(("launcher-category", i))
+                            .tab_stop(false)
+                            .ghost()
+                            .xsmall()
+                            .label(label)
+                            .selected(cat == category)
+                            .on_click(move |_, window, cx| {
+                                let _ = ws.update(cx, |ws, cx| {
+                                    ws.switch_launcher_category(cat, window, cx)
+                                });
+                            }),
+                    );
+                }
+                let ws = ws_header.clone();
+                header.child(div().flex_1()).child(
+                    Button::new("launcher-new-local-btn")
+                        .tab_stop(false)
+                        .ghost()
+                        .xsmall()
+                        .icon(LucideIcon::SquareTerminal)
+                        .label("新建本地终端")
+                        .on_click(move |_, window, cx| {
+                            let _ = ws.update(cx, |ws, cx| {
+                                ws.execute_palette_action(PaletteAction::NewLocalTab, window, cx)
+                            });
+                        }),
+                )
+            })
+            .footer(move |state, _, cx| {
+                let selected = state
+                    .selected_index()
+                    .and_then(|ix| footer_actions.get(ix.section)?.get(ix.row));
+                let mut footer = h_flex()
+                    .px_2()
+                    .py_1()
+                    .gap_1()
+                    .items_center()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(div().flex_1().child(
+                        "↵ 打开 · ⇧↵ 水平分屏 · ⌥↵ 垂直分屏 · Tab 分类 · Esc 清空/关闭",
+                    ));
+                if let Some(PaletteAction::ConnectHostTab(_)) = selected {
+                    for (id, label, icon, horizontal) in [
+                        (
+                            "launcher-split-horizontal",
+                            "水平分屏",
+                            LucideIcon::Columns2,
+                            true,
+                        ),
+                        (
+                            "launcher-split-vertical",
+                            "垂直分屏",
+                            LucideIcon::Rows2,
+                            false,
+                        ),
+                    ] {
+                        let ws = ws_footer.clone();
+                        footer = footer.child(
+                            Button::new(id)
+                                .tab_stop(false)
+                                .ghost()
+                                .xsmall()
+                                .compact()
+                                .icon(icon)
+                                .label(label)
+                                .on_click(move |_, window, cx| {
+                                    let _ = ws.update(cx, |ws, cx| {
+                                        ws.confirm_launcher_split(horizontal, window, cx)
+                                    });
+                                }),
+                        );
+                    }
+                }
+                footer
+            })
+            .on_query(move |query, _, cx| {
+                let _ = ws_query.update(cx, |ws, cx| {
+                    ws.launcher.raw_query = query.to_owned();
+                    ws.launcher.host_page_limit = LAUNCHER_PAGE_SIZE;
+                    cx.notify();
+                });
+            })
+            .on_confirm(move |ix, window, cx| {
+                if let Some(action) = confirm_actions.get(ix.section).and_then(|s| s.get(ix.row)) {
+                    let _ = ws_confirm.update(cx, |ws, cx| {
+                        ws.execute_palette_action(action.clone(), window, cx)
+                    });
                 }
             })
             .on_cancel(move |window, cx| {
-                ws_cancel.update(cx, |ws, cx| ws.close_command_palette(window, cx));
+                let _ = ws_cancel.update(cx, |ws, cx| ws.close_command_palette(window, cx));
             });
 
         Some(
@@ -3621,16 +4223,33 @@ impl MicaWorkspace {
                 .absolute()
                 .occlude()
                 .inset_0()
-                .bg(cx.theme().overlay)
+                .bg(gpui_kit::black().opacity(if self.settings.dark_mode { 0.24 } else { 0.12 }))
                 .flex()
                 .justify_center()
                 .items_start()
                 .pt(px(68.0))
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    ws_backdrop.update(cx, |ws, cx| ws.close_command_palette(window, cx));
+                    let _ = weak.update(cx, |ws, cx| ws.close_command_palette(window, cx));
                 })
                 .child(
                     div()
+                        .key_context("MicaLauncher")
+                        .on_action(cx.listener(
+                            |ws, _: &LauncherConfirmSplitHorizontal, window, cx| {
+                                ws.confirm_launcher_split(true, window, cx)
+                            },
+                        ))
+                        .on_action(cx.listener(
+                            |ws, _: &LauncherConfirmSplitVertical, window, cx| {
+                                ws.confirm_launcher_split(false, window, cx)
+                            },
+                        ))
+                        .on_action(cx.listener(|ws, _: &LauncherNextCategory, window, cx| {
+                            ws.cycle_launcher_category(true, window, cx)
+                        }))
+                        .on_action(cx.listener(|ws, _: &LauncherPrevCategory, window, cx| {
+                            ws.cycle_launcher_category(false, window, cx)
+                        }))
                         .w(px(600.0))
                         .max_w(px(640.0))
                         .rounded(px(12.0))
@@ -3665,11 +4284,23 @@ impl MicaWorkspace {
             .settings
             .shortcuts
             .match_action(&event.keystroke, ShortcutScope::Workspace);
-        if self.command_palette_open {
+        if self.launcher.open {
             if matched == Some(ShortcutAction::OpenCommandPalette) {
                 cx.stop_propagation();
                 self.close_command_palette(window, cx);
             }
+            return;
+        }
+        if self.drawer.open
+            && !self.drawer.pinned
+            && self.drawer.active_popup_count == 0
+            && event.keystroke.key == "escape"
+            && !event.keystroke.modifiers.modified()
+        {
+            cx.stop_propagation();
+            self.drawer.close();
+            self.focus_active_pane(window, cx);
+            cx.notify();
             return;
         }
         let Some(action) = matched else {
@@ -3749,6 +4380,8 @@ impl MicaWorkspace {
         cx: &App,
     ) -> AnyElement {
         let tid = tab.id.clone();
+        let tid_middle = tid.clone();
+        let ws_middle = workspace.clone();
         let tid_close = tid.clone();
         let tid_ctx_h = tid.clone();
         let tid_ctx_v = tid.clone();
@@ -3814,6 +4447,7 @@ impl MicaWorkspace {
 
         h_flex()
             .id(SharedString::from(format!("ws-tab-{tid}")))
+            .group("ws-tab-pill")
             .flex_shrink_0()
             .max_w(px(228.0))
             .h(px(30.0))
@@ -3842,11 +4476,14 @@ impl MicaWorkspace {
                     s.bg(cx.theme().list_hover)
                 }
             })
-            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                window.prevent_default();
-            })
+            .on_any_mouse_down(|_, window, _| window.prevent_default())
             .on_click(move |_, window, cx| {
                 ws_sel.update(cx, |ws, cx| ws.select_tab(&tid, window, cx));
+            })
+            .on_aux_click(move |ev, window, cx| {
+                if ev.is_middle_click() {
+                    ws_middle.update(cx, |ws, cx| ws.close_tab(&tid_middle, window, cx));
+                }
             })
             .context_menu(move |menu, _, _| {
                 let wh = ws_c_h.clone();
@@ -3919,6 +4556,12 @@ impl MicaWorkspace {
             )
             .child(
                 div()
+                    .flex_none()
+                    .size(px(20.0))
+                    .when(!is_active, |slot| {
+                        slot.invisible()
+                            .group_hover("ws-tab-pill", |slot| slot.visible())
+                    })
                     .on_mouse_down(MouseButton::Left, |_, window, cx| {
                         window.prevent_default();
                         cx.stop_propagation();
@@ -3949,11 +4592,10 @@ impl MicaWorkspace {
             .tab_stop(false)
             .ghost()
             .small()
-            .h(px(28.0))
-            .px_2p5()
+            .size(px(28.0))
             .icon(LucideIcon::Code)
-            .label("片段")
-            .tooltip("快捷命令片段与多机广播（零尺寸重排）");
+            .accessibility_label("快捷命令片段")
+            .tooltip("快捷命令片段与多机广播");
 
         Popover::new("toolbar-snippets-popover")
             .anchor(Anchor::TopRight)
@@ -4243,37 +4885,20 @@ impl MicaWorkspace {
     }
 
     #[inline(never)]
-    fn render_titlebar_element(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let ws_ent = cx.entity().clone();
-        let ws_sidebar = ws_ent.clone();
-        let ws_vault = ws_ent.clone();
-        let ws_new_local = ws_ent.clone();
-        let ws_quick_palette = ws_ent.clone();
-        let ws_menu_local = ws_ent.clone();
-        let ws_menu_ssh = ws_ent.clone();
-        let ws_menu_vault = ws_ent.clone();
-        let ws_stop_bcast = ws_ent.clone();
-        let ws_sftp = ws_ent.clone();
-        let ws_theme = ws_ent.clone();
-        let ws_settings = ws_ent.clone();
-
-        let show_sidebar = self.settings.show_left_sidebar;
+    fn render_titlebar_element(
+        &self,
+        sftp: &WorkspaceSftpState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ws_ent = cx.entity();
         let in_vault = matches!(self.center_mode, WorkspaceCenterMode::Vault(_));
-        let show_sftp = self.settings.show_sftp_panel;
-        let dark_mode = self.settings.dark_mode;
         let broadcast_count = self.broadcast_targets.as_ref().map(|v| v.len());
-        let theme_pack = ThemeRegistry::global().current();
-        let alt_theme_name = if dark_mode {
-            theme_pack.resolve(&self.settings.light_theme, false).name
-        } else {
-            theme_pack.resolve(&self.settings.dark_theme, true).name
-        };
-        let transfers = self.sftp_panel.read(cx).active_transfer_count();
         let shortcut_tooltip =
             |label: &str, action| tooltip(label, self.settings.shortcuts.get(action).as_ref());
-        let app_paths = self.paths.clone();
-        let paths_for_logs = self.paths.clone();
-        let snippets_popover = self.render_toolbar_snippets_popover(cx);
+        let vault_bounds = self.left_vault_bounds.clone();
+        let launcher_bounds = self.left_launcher_bounds.clone();
+        let drag_bounds = self.drag_bounds.clone();
 
         let tab_chrome = terminal_tab_chrome(cx);
         let active_tid = (self.center_mode == WorkspaceCenterMode::Terminals)
@@ -4385,7 +5010,11 @@ impl MicaWorkspace {
 
         let drag_space = bind_drag_region(
             "titlebar-drag-space",
-            div().flex_1().min_w(px(32.0)).h_full(),
+            div()
+                .flex_1()
+                .min_w(px(40.0))
+                .h_full()
+                .on_prepaint(move |b, _, _| drag_bounds.set(Some(b))),
             window,
         );
         let understrip_drag = bind_drag_region(
@@ -4417,54 +5046,57 @@ impl MicaWorkspace {
                     .items_center()
                     .child(
                         h_flex()
+                            .id("titlebar-left-anchors")
                             .flex_shrink_0()
                             .gap_1()
                             .items_center()
                             .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                window.prevent_default();
+                                window.prevent_default()
                             })
                             .child(
-                                icon_button("open-vault-hub-btn")
-                                    .w_auto()
-                                    .px_2p5()
-                                    .selected(in_vault)
-                                    .icon(LucideIcon::House)
-                                    .label("资产库")
-                                    .tooltip("打开全宽主机、片段与密钥资产库（后台保留所有终端连接）")
-                                    .on_click(move |_, window, cx| {
-                                        ws_vault
-                                            .update(cx, |ws, cx| ws.toggle_vault_hub(window, cx));
-                                    }),
+                                div()
+                                    .relative()
+                                    .flex_shrink_0()
+                                    .size(px(28.0))
+                                    .on_prepaint(move |b, _, _| vault_bounds.set(Some(b)))
+                                    .child(
+                                        icon_button("open-vault-hub-btn")
+                                            .selected(in_vault)
+                                            .icon(LucideIcon::House)
+                                            .accessibility_label("资产库")
+                                            .tooltip("打开主机、片段与密钥资产库")
+                                            .on_click(cx.listener(|ws, _, window, cx| {
+                                                ws.toggle_vault_hub(window, cx)
+                                            })),
+                                    ),
                             )
                             .child(
-                                icon_button("toggle-left-sidebar")
-                                    .selected(show_sidebar)
-                                    .icon(if show_sidebar {
-                                        LucideIcon::PanelLeftClose
-                                    } else {
-                                        LucideIcon::PanelLeftOpen
-                                    })
-                                    .tooltip(shortcut_tooltip(
-                                        if show_sidebar {
-                                            "隐藏紧凑侧栏"
-                                        } else {
-                                            "展开紧凑侧栏（可选）"
-                                        },
-                                        ShortcutAction::ToggleLeftSidebar,
-                                    ))
-                                    .on_click(move |_, window, cx| {
-                                        ws_sidebar.update(cx, |ws, cx| {
-                                            ws.toggle_left_sidebar(window, cx)
-                                        });
-                                    }),
+                                div()
+                                    .relative()
+                                    .flex_shrink_0()
+                                    .size(px(28.0))
+                                    .on_prepaint(move |b, _, _| launcher_bounds.set(Some(b)))
+                                    .child(
+                                        icon_button("open-quick-connect-btn")
+                                            .selected(self.launcher.open)
+                                            .icon(LucideIcon::Search)
+                                            .accessibility_label("命令与主机启动器")
+                                            .tooltip(shortcut_tooltip(
+                                                "打开命令与主机面板",
+                                                ShortcutAction::OpenCommandPalette,
+                                            ))
+                                            .on_click(cx.listener(|ws, _, window, cx| {
+                                                ws.toggle_command_palette(window, cx)
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(1.0))
+                                    .h(px(14.0))
+                                    .bg(cx.theme().border),
                             ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .w(px(1.0))
-                            .h(px(14.0))
-                            .bg(cx.theme().border),
                     )
                     .children((!tab_strip_children.is_empty()).then(|| {
                         div()
@@ -4488,88 +5120,11 @@ impl MicaWorkspace {
                             )
                             .horizontal_scrollbar(&self.tab_scroll_handle)
                     }))
-                    .child(
-                        // Keep `new-local-tab-btn` immediately adjacent to `#workspace-tab-strip` (+20px invariant)
-                        h_flex()
-                            .flex_shrink_0()
-                            .gap_0p5()
-                            .items_center()
-                            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                window.prevent_default();
-                            })
-                            .child(
-                                icon_button("new-local-tab-btn")
-                                    .icon(LucideIcon::Plus)
-                                    .tooltip(shortcut_tooltip(
-                                        ShortcutAction::NewLocalTab.label(),
-                                        ShortcutAction::NewLocalTab,
-                                    ))
-                                    .on_click(move |_, window, cx| {
-                                        ws_new_local.update(cx, |ws, cx| {
-                                            ws.open_local_shell_tab(window, cx)
-                                        });
-                                    }),
-                            )
-                            .child(
-                                icon_button("open-quick-connect-btn")
-                                    .w_auto()
-                                    .px_2()
-                                    .icon(LucideIcon::Command)
-                                    .label("连接…")
-                                    .tooltip(shortcut_tooltip(
-                                        ShortcutAction::OpenCommandPalette.label(),
-                                        ShortcutAction::OpenCommandPalette,
-                                    ))
-                                    .on_click(move |_, window, cx| {
-                                        ws_quick_palette.update(cx, |ws, cx| {
-                                            ws.toggle_command_palette(window, cx)
-                                        });
-                                    }),
-                            )
-                            .child(
-                                icon_button("new-session-more-menu")
-                                    .size(px(24.0))
-                                    .icon(LucideIcon::ChevronDown)
-                                    .tooltip("更多新建选项")
-                                    .dropdown_menu(move |menu, _, _| {
-                                        let wl = ws_menu_local.clone();
-                                        let ws = ws_menu_ssh.clone();
-                                        let wv = ws_menu_vault.clone();
-                                        menu.item(
-                                            PopupMenuItem::new("新建本地终端")
-                                                .icon(LucideIcon::Terminal)
-                                                .on_click(move |_, window, cx| {
-                                                    wl.update(cx, |w, cx| {
-                                                        w.open_local_shell_tab(window, cx)
-                                                    });
-                                                }),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new("新建 SSH 主机…")
-                                                .icon(LucideIcon::Server)
-                                                .on_click(move |_, window, cx| {
-                                                    ws.update(cx, |w, cx| {
-                                                        w.open_host_dialog(None, None, window, cx)
-                                                    });
-                                                }),
-                                        )
-                                        .separator()
-                                        .item(
-                                            PopupMenuItem::new("生成新 SSH 密钥对…")
-                                                .icon(LucideIcon::Sparkles)
-                                                .on_click(move |_, window, cx| {
-                                                    wv.update(cx, |w, cx| {
-                                                        w.open_generate_ssh_key_dialog(window, cx)
-                                                    });
-                                                }),
-                                        )
-                                    }),
-                            ),
-                    )
                     .child(drag_space),
             )
             .child(
                 h_flex()
+                    .id("titlebar-right-tools")
                     .h_full()
                     .flex_shrink_0()
                     .pr_1p5()
@@ -4590,9 +5145,9 @@ impl MicaWorkspace {
                             .border_color(cx.theme().warning.opacity(0.5))
                             .bg(cx.theme().warning.opacity(0.18))
                             .cursor_pointer()
-                            .on_click(move |_, window, cx| {
-                                ws_stop_bcast.update(cx, |ws, cx| ws.stop_broadcast(window, cx));
-                            })
+                            .on_click(
+                                cx.listener(|ws, _, window, cx| ws.stop_broadcast(window, cx)),
+                            )
                             .child(
                                 Icon::new(LucideIcon::Radio)
                                     .xsmall()
@@ -4606,75 +5161,141 @@ impl MicaWorkspace {
                                     .child(format!("广播 · {cnt} 台 ✕")),
                             )
                     }))
-                    .child(snippets_popover)
-                    .child(
-                        icon_button("toggle-sftp-panel")
-                            .w_auto()
-                            .px_2p5()
-                            .selected(show_sftp)
-                            .icon(if show_sftp {
-                                LucideIcon::PanelRightClose
-                            } else {
-                                LucideIcon::PanelRightOpen
-                            })
-                            .label(if transfers > 0 {
-                                format!("SFTP · {transfers}")
-                            } else {
-                                "SFTP".into()
-                            })
-                            .tooltip(shortcut_tooltip(
-                                "切换右侧 SFTP 文件管理器",
-                                ShortcutAction::ToggleSftpPanel,
-                            ))
-                            .on_click(move |_, window, cx| {
-                                ws_sftp.update(cx, |ws, cx| ws.toggle_sftp_panel(window, cx));
-                            }),
-                    )
-                    .child(
-                        icon_button("quick-theme-toggle-btn")
-                            .icon(if dark_mode {
-                                LucideIcon::Sun
-                            } else {
-                                LucideIcon::Moon
-                            })
-                            .tooltip(if dark_mode {
-                                format!("切换为浅色模式 ({alt_theme_name})")
-                            } else {
-                                format!("切换为深色模式 ({alt_theme_name})")
-                            })
-                            .on_click(move |_, window, cx| {
-                                ws_theme.update(cx, |ws, cx| {
-                                    ws.set_dark_mode(!dark_mode, window, cx)
-                                });
-                            }),
-                    )
-                    .when(self.settings.debug_logging, |bar| {
+                    .when(!in_vault && !self.tabs.is_empty(), |bar| {
+                        bar.child(self.render_toolbar_snippets_popover(cx))
+                    })
+                    .when(sftp.toolbar_visible, |bar| {
                         bar.child(
-                            icon_button("open-logs-btn")
-                                .icon(LucideIcon::Terminal)
-                                .accessibility_label("诊断日志")
-                                .tooltip("查看运行与崩溃诊断日志")
-                                .on_click(move |_, window, cx| {
-                                    crate::ui::modals::open_logs_modal(
-                                        paths_for_logs.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                }),
+                            icon_button("toggle-sftp-panel")
+                                .relative()
+                                .selected(sftp.open)
+                                .icon(LucideIcon::FolderOpen)
+                                .accessibility_label("SFTP 文件与传输队列")
+                                .tooltip(shortcut_tooltip(
+                                    "切换右侧 SFTP 文件面板",
+                                    ShortcutAction::ToggleSftpPanel,
+                                ))
+                                .when(sftp.transfer_count > 0, |button| {
+                                    button.child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .right_0()
+                                            .rounded_full()
+                                            .px(px(3.0))
+                                            .bg(cx.theme().primary)
+                                            .text_color(cx.theme().primary_foreground)
+                                            .text_size(px(9.0))
+                                            .line_height(px(12.0))
+                                            .child(sftp.transfer_count.to_string()),
+                                    )
+                                })
+                                .on_click(cx.listener(|ws, _, window, cx| {
+                                    ws.toggle_sftp_panel(window, cx)
+                                })),
                         )
                     })
                     .child(
-                        icon_button("open-settings-btn")
+                        icon_button("workspace-more-menu-btn")
                             .icon(LucideIcon::SlidersHorizontal)
-                            .tooltip(shortcut_tooltip("偏好设置", ShortcutAction::OpenSettings))
-                            .on_click(move |_, window, cx| {
-                                open_settings_modal(
-                                    ws_settings.clone(),
-                                    app_paths.clone(),
-                                    window,
-                                    cx,
-                                );
-                            }),
+                            .accessibility_label("工作区菜单")
+                            .tooltip("工作区菜单")
+                            .dropdown_menu_with_anchor(
+                                Anchor::TopRight,
+                                move |menu, window, cx| {
+                                    let ws = ws_ent.read(cx);
+                                    let settings = &ws.settings;
+                                    let dark = settings.dark_mode;
+                                    let themes = ThemeRegistry::global().current();
+                                    let alt_theme = if dark {
+                                        themes.resolve(&settings.light_theme, false)
+                                    } else {
+                                        themes.resolve(&settings.dark_theme, true)
+                                    };
+                                    let mode = if dark { "浅色" } else { "深色" };
+                                    let label = |text, action| {
+                                        tooltip(text, settings.shortcuts.get(action).as_ref())
+                                    };
+                                    let state = ws.sftp_state(cx);
+                                    let paths = ws.paths.clone();
+                                    let ws_settings = ws_ent.clone();
+                                    menu.item(
+                                        PopupMenuItem::new(format!(
+                                            "切换为{mode}模式 ({})",
+                                            alt_theme.name
+                                        ))
+                                        .icon(if dark {
+                                            LucideIcon::Sun
+                                        } else {
+                                            LucideIcon::Moon
+                                        })
+                                        .on_click(
+                                            window.listener_for(
+                                                &ws_ent,
+                                                move |ws, _, window, cx| {
+                                                    ws.set_dark_mode(!dark, window, cx)
+                                                },
+                                            ),
+                                        ),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new(label(
+                                            "左侧快捷抽屉",
+                                            ShortcutAction::ToggleLeftSidebar,
+                                        ))
+                                        .checked(ws.drawer.open)
+                                        .on_click(
+                                            window.listener_for(&ws_ent, |ws, _, window, cx| {
+                                                ws.toggle_left_sidebar(window, cx)
+                                            }),
+                                        ),
+                                    )
+                                    .when(state.toolbar_visible, |menu| {
+                                        menu.item(
+                                            PopupMenuItem::new(label(
+                                                "右侧 SFTP 文件面板",
+                                                ShortcutAction::ToggleSftpPanel,
+                                            ))
+                                            .checked(state.open)
+                                            .on_click(window.listener_for(
+                                                &ws_ent,
+                                                |ws, _, window, cx| {
+                                                    ws.toggle_sftp_panel(window, cx)
+                                                },
+                                            )),
+                                        )
+                                    })
+                                    .when(settings.debug_logging, |menu| {
+                                        menu.item(PopupMenuItem::new("查看运行诊断日志…").on_click(
+                                            move |_, window, cx| {
+                                                crate::ui::modals::open_logs_modal(
+                                                    paths.clone(),
+                                                    window,
+                                                    cx,
+                                                )
+                                            },
+                                        ))
+                                    })
+                                    .separator()
+                                    .item(
+                                        PopupMenuItem::new(label(
+                                            "偏好设置…",
+                                            ShortcutAction::OpenSettings,
+                                        ))
+                                        .on_click(
+                                            move |_, window, cx| {
+                                                let paths = ws_settings.read(cx).paths.clone();
+                                                open_settings_modal(
+                                                    ws_settings.clone(),
+                                                    paths,
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        ),
+                                    )
+                                },
+                            ),
                     ),
             );
 
@@ -4879,84 +5500,138 @@ impl MicaWorkspace {
 
 impl Render for MicaWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title_bar = self.render_titlebar_element(window, cx);
+        let sftp = self.sftp_state(cx);
+        let title_bar = self.render_titlebar_element(&sftp, window, cx);
         let center_content = self.render_center_workspace(cx);
         let palette_overlay = self.render_command_palette_overlay(cx);
 
-        let show_left = self.settings.show_left_sidebar;
-        let show_right = self.settings.show_sftp_panel;
-
-        let body = if !show_left && !show_right {
-            div()
-                .flex_1()
-                .min_h_0()
-                .child(center_content)
-                .into_any_element()
-        } else {
-            let layout_key = match (show_left, show_right) {
-                (true, true) => "main-layout-lcr",
-                (true, false) => "main-layout-lc",
-                (false, true) => "main-layout-cr",
-                (false, false) => "main-layout-c",
-            };
-            let mut group = with_gap_handle(h_resizable(layout_key));
-
-            if show_left {
-                let has_active = self.active_tab().is_some();
-                let tab_ssh = self
-                    .active_tab()
-                    .map(|t| Self::connected_ssh_sessions_in_tab(t, cx).len())
-                    .unwrap_or(0);
-                let all_ssh = self.connected_ssh_sessions_all(cx).len();
-                let sidebar = LeftSidebar::new(
-                    cx.entity().clone(),
-                    self.sidebar_section,
-                    self.sidebar_search_input.clone(),
-                    self.hosts
-                        .flatten_visible_with_keychain(&self.sidebar_query, &self.keychain),
-                    self.filtered_snippets(),
-                    self.filtered_keychain(),
-                    self.selected_sidebar_id.clone(),
-                    has_active,
-                    tab_ssh,
-                    all_ssh,
-                );
-                group = group.child(
-                    resizable_panel()
-                        .size(px(252.0))
-                        .size_range(px(200.0)..px(400.0))
-                        .child(div().size_full().pr(px(SPLIT_HALF_GAP)).child(sidebar)),
-                );
-            }
-
-            let center_pad_l = if show_left { px(SPLIT_HALF_GAP) } else { px(0.0) };
-            let center_pad_r = if show_right { px(SPLIT_HALF_GAP) } else { px(0.0) };
-            group = group.child(
-                resizable_panel().child(
-                    div()
-                        .size_full()
-                        .pl(center_pad_l)
-                        .pr(center_pad_r)
-                        .child(center_content),
-                ),
-            );
-
-            if show_right {
-                group = group.child(
-                    resizable_panel()
-                        .size(px(344.0))
-                        .size_range(px(260.0)..px(560.0))
+        let body = div().flex_1().min_h_0().map(|body| {
+            if sftp.open {
+                body.child(
+                    with_gap_handle(h_resizable("main-layout-cr"))
                         .child(
-                            div()
-                                .size_full()
-                                .pl(px(SPLIT_HALF_GAP))
-                                .child(self.sftp_panel.clone()),
+                            resizable_panel().child(
+                                div()
+                                    .size_full()
+                                    .pr(px(SPLIT_HALF_GAP))
+                                    .child(center_content),
+                            ),
+                        )
+                        .child(
+                            resizable_panel()
+                                .size(px(344.0))
+                                .size_range(px(260.0)..px(560.0))
+                                .child(
+                                    div()
+                                        .size_full()
+                                        .pl(px(SPLIT_HALF_GAP))
+                                        .child(self.sftp_panel.clone()),
+                                ),
                         ),
-                );
+                )
+            } else {
+                body.child(center_content)
             }
+        });
+        // Observe above the terminal grid's occluding hitbox; the press still reaches the grid.
+        let outside_drawer = (self.drawer.open && !self.drawer.pinned).then(|| {
+            div()
+                .absolute()
+                .left(px(248.0))
+                .right_0()
+                .top_0()
+                .bottom_0()
+                .capture_any_mouse_down(cx.listener(|ws, _, _, cx| {
+                    if ws.drawer.active_popup_count == 0 {
+                        ws.drawer.close();
+                        cx.notify();
+                    }
+                }))
+        });
 
-            div().flex_1().min_h_0().child(group).into_any_element()
-        };
+        let drawer = self.drawer.open.then(|| {
+            let sidebar = LeftSidebar::new(
+                cx.entity(),
+                self.sidebar_section,
+                self.sidebar_search_input.clone(),
+                self.hosts
+                    .flatten_visible_with_keychain(&self.sidebar_query, &self.keychain),
+                self.filtered_snippets(),
+                self.filtered_keychain(),
+                self.selected_sidebar_id.clone(),
+                self.active_tab().is_some(),
+                self.active_tab()
+                    .map(|t| Self::connected_ssh_sessions_in_tab(t, cx).len())
+                    .unwrap_or(0),
+                self.connected_ssh_sessions_all(cx).len(),
+            );
+            div()
+                .id("left-floating-drawer")
+                .absolute()
+                .occlude()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .w(px(248.0))
+                .shadow_lg()
+                .hover_listener_mode(gpui_kit::HoverListenerMode::InputModalityIndependent)
+                .on_hover(cx.listener(|ws, inside: &bool, window, cx| {
+                    ws.drawer.hover_inside = *inside;
+                    ws.schedule_drawer_hide(window, cx);
+                }))
+                .child(sidebar)
+        });
+        let sensor = (!self.drawer.open && self.center_mode == WorkspaceCenterMode::Terminals)
+            .then(|| {
+                div()
+                    .id("left-drawer-edge-sensor")
+                    .group("left-edge-handle")
+                    .absolute()
+                    .left(px(1.0))
+                    .top_1_2()
+                    .mt(px(-32.0))
+                    .h(px(64.0))
+                    .w(px(8.0))
+                    .occlude()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_hover(cx.listener(|ws, inside: &bool, window, cx| {
+                        ws.drawer.peek_timer = inside.then(|| {
+                            cx.spawn_in(window, async |weak, cx| {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(140))
+                                    .await;
+                                let _ = weak.update(cx, |ws, cx| {
+                                    if ws.center_mode == WorkspaceCenterMode::Terminals {
+                                        ws.drawer.open = true;
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                        });
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|ws, _, window, cx| {
+                            window.prevent_default();
+                            ws.drawer.peek_timer = None;
+                            ws.drawer.open = true;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .w(px(3.0))
+                            .h(px(32.0))
+                            .rounded_full()
+                            .bg(cx.theme().muted_foreground.opacity(0.24))
+                            .group_hover("left-edge-handle", |pill| {
+                                pill.bg(cx.theme().primary.opacity(0.75)).h(px(40.0))
+                            }),
+                    )
+            });
 
         let floating_drag_capture = self.floating_drag.is_some().then(|| {
             let ws_move = cx.entity().downgrade();
@@ -5011,14 +5686,257 @@ impl Render for MicaWorkspace {
             .child(
                 v_flex()
                     .id("mica-workspace-stage")
+                    .relative()
                     .track_focus(&self.focus_handle)
                     .flex_1()
                     .min_h_0()
                     .mx(px(6.0))
                     .mb(px(6.0))
                     .bg(cx.theme().title_bar)
-                    .child(body),
+                    .child(body)
+                    .children(outside_drawer)
+                    .children(sensor)
+                    .children(drawer),
             )
             .children(palette_overlay)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::SshHostConfig;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ssh_preference_and_temporary_transfer_queue_follow_the_current_view() {
+        use crate::domain::MemoryCredentialStore;
+        use crate::sftp::{TransferDirection, TransferRecord, TransferStatus};
+
+        let root = std::env::temp_dir().join(format!("mica-sftp-view-{}", uuid::Uuid::new_v4()));
+        let paths = AppPaths::from_root(&root).unwrap();
+        let store = WorkspaceStore::open(&paths.db_path).unwrap();
+        let mut snap = WorkspaceSnapshot::default();
+        snap.settings.show_sftp_panel = true;
+        let host = HostNode::new_host(
+            "SSH",
+            None,
+            SshHostConfig {
+                host: "example.invalid".into(),
+                auth: SshAuthConfig::PrivateKeyPath {
+                    path: "test-key".into(),
+                },
+                ..Default::default()
+            },
+        );
+        let id = host.id.clone();
+        snap.hosts.upsert(host);
+        // Only tab and panel transitions are under test. No SSH I/O is driven.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        gpui_kit::platform::headless()
+            .with_assets(gpui_kit::assets::AllAssets)
+            .run(move |cx| {
+                gpui_kit::init(cx);
+                let (window, workspace) =
+                    gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                        cx.new(|cx| {
+                            MicaWorkspace::new(
+                                paths,
+                                store,
+                                snap,
+                                Arc::new(MemoryCredentialStore::default()),
+                                runtime.handle().clone(),
+                                window,
+                                cx,
+                            )
+                        })
+                    })
+                    .unwrap();
+                window
+                    .update(cx, |_, window, cx| {
+                        workspace.update(cx, |ws, cx| {
+                            assert!(!ws.sftp_state(cx).toolbar_visible);
+                            assert!(ws.connect_host_in_new_tab(&id, window, cx));
+                            assert!(
+                                ws.effective_sftp_panel_open(cx)
+                                    && ws.sftp_panel.read(cx).panel_visible
+                            );
+                            ws.toggle_vault_hub(window, cx);
+                            assert!(!ws.effective_sftp_panel_open(cx));
+                            ws.sftp_panel.update(cx, |p, cx| {
+                                p.transfers.push(TransferRecord {
+                                    id: "upload".into(),
+                                    session_label: "SSH".into(),
+                                    direction: TransferDirection::Upload,
+                                    file_name: "example".into(),
+                                    bytes_done: 0,
+                                    bytes_total: None,
+                                    status: TransferStatus::Failed("interrupted".into()),
+                                });
+                                cx.notify();
+                            });
+                            assert!(ws.sftp_state(cx).toolbar_visible);
+                            assert!(!ws.effective_sftp_panel_open(cx));
+                            ws.toggle_sftp_panel(window, cx);
+                            assert!(
+                                ws.effective_sftp_panel_open(cx)
+                                    && ws.sftp_state(cx).session.is_none()
+                            );
+                            ws.toggle_sftp_panel(window, cx);
+                            assert!(
+                                !ws.sftp_panel.read(cx).panel_visible
+                                    && ws.settings.show_sftp_panel
+                            );
+                            ws.toggle_vault_hub(window, cx);
+                            assert!(ws.sftp_panel.read(cx).panel_visible);
+                        });
+                    })
+                    .unwrap();
+                cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+            });
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn launcher_prefix_overrides_the_selected_category() {
+        use LauncherCategory::*;
+        for (raw, expected) in [
+            ("@  ops@主机:2222  ", (Hosts, "ops@主机:2222")),
+            ("> 切换", (Commands, "切换")),
+            ("/  df -h / ", (Snippets, "df -h /")),
+            ("@", (Hosts, "")),
+            ("  qa/staging  ", (Commands, "qa/staging")),
+        ] {
+            assert_eq!(parse_launcher_query(raw, Commands), expected);
+        }
+    }
+
+    #[test]
+    fn launcher_scores_identity_before_endpoint_path_and_notes() {
+        let folder = HostNode::new_folder("OPS", None);
+        let mut tree = HostTree {
+            nodes: vec![folder.clone()],
+        };
+        for (name, host, parent, tag, note) in [
+            ("OPS", "a", None, "", ""),
+            ("ops-api", "b", None, "", ""),
+            ("edge", "ops.example", None, "", ""),
+            ("my-ops", "d", None, "", ""),
+            ("store", "e", Some(folder.id.clone()), "", ""),
+            ("cache", "f", None, "Ops", ""),
+            ("worker", "g", None, "", "team OPS"),
+        ] {
+            tree.nodes.push(HostNode::new_host(
+                name,
+                parent,
+                SshHostConfig {
+                    host: host.into(),
+                    environment_tag: tag.into(),
+                    remark: note.into(),
+                    ..Default::default()
+                },
+            ));
+        }
+        let mut launcher = LauncherSessionState {
+            raw_query: "@oPs".into(),
+            ..Default::default()
+        };
+        let recent = [tree.nodes.last().unwrap().id.clone()];
+        launcher.cache_hosts(&tree, &[], &recent);
+        let names: Vec<_> = launcher
+            .rows(&[], false)
+            .into_iter()
+            .map(|(_, _, entry)| {
+                let LauncherEntry::Host(h) = entry else {
+                    panic!("expected a host")
+                };
+                h.name.as_str()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "OPS", "ops-api", "edge", "my-ops", "store", "worker", "cache"
+            ]
+        );
+        for query in ["@root@ops.", "@ops.example:2"] {
+            launcher.raw_query = query.into();
+            assert_eq!(launcher.rows(&[], false).len(), 1);
+        }
+    }
+
+    #[test]
+    fn large_nested_host_trees_have_bounded_search_and_reachable_pages() {
+        for total in [100, 1000] {
+            let root = HostNode::new_folder("Fleet", None);
+            let folder = HostNode::new_folder("East", Some(root.id.clone()));
+            let mut tree = HostTree {
+                nodes: vec![root, folder.clone()],
+            };
+            for i in (0..total).rev() {
+                tree.nodes.push(HostNode::new_host(
+                    format!("node-{i:04}"),
+                    Some(folder.id.clone()),
+                    SshHostConfig::default(),
+                ));
+            }
+            let recent: Vec<_> = tree.nodes[2..10].iter().map(|h| h.id.clone()).collect();
+            let mut launcher = LauncherSessionState::default();
+            launcher.cache_hosts(&tree, &[], &recent);
+            let actions = |launcher: &LauncherSessionState| {
+                launcher
+                    .rows(&[], false)
+                    .iter()
+                    .map(|(_, _, entry)| entry.item_and_action().1)
+                    .collect::<Vec<_>>()
+            };
+            let home = actions(&launcher);
+            assert_eq!(
+                home[..2],
+                [PaletteAction::NewLocalTab, PaletteAction::NewSshHost]
+            );
+            assert_eq!(
+                home[2..7],
+                recent[..5]
+                    .iter()
+                    .cloned()
+                    .map(PaletteAction::ConnectHostTab)
+                    .collect::<Vec<_>>()
+            );
+            let rows = launcher.rows(&[], false);
+            let headings = rows.chunk_by(|a, b| a.1 == b.1).count();
+            assert!(home.len() + headings <= 18);
+            assert!(home.contains(&PaletteAction::SwitchCategory(LauncherCategory::Hosts)));
+
+            launcher.raw_query = "@fleet / east".into();
+            let matches = actions(&launcher);
+            assert_eq!(matches.len(), 50);
+            assert_eq!(matches[0], PaletteAction::ConnectHostTab(recent[0].clone()));
+            launcher.raw_query.clear();
+            launcher.category = LauncherCategory::Hosts;
+            let mut reached = Vec::new();
+            loop {
+                let mut page = actions(&launcher);
+                let more = page.last() == Some(&PaletteAction::LoadMoreHosts);
+                if more {
+                    page.pop();
+                }
+                assert_eq!(page.len(), launcher.host_page_limit.min(total));
+                assert!(page.starts_with(&reached));
+                reached = page;
+                if !more {
+                    break;
+                }
+                launcher.host_page_limit += LAUNCHER_PAGE_SIZE;
+            }
+            let tree_order: Vec<_> = tree.nodes[2..]
+                .iter()
+                .rev()
+                .map(|node| PaletteAction::ConnectHostTab(node.id.clone()))
+                .collect();
+            assert_eq!(reached, tree_order);
+        }
     }
 }

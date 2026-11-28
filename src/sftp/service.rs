@@ -183,7 +183,8 @@ pub struct SftpService {
 }
 
 impl SftpService {
-    pub(crate) fn from_ssh_handle(
+    /// Share an established SSH transport with the file manager.
+    pub fn from_ssh_handle(
         handle: Arc<client::Handle<SshClientHandler>>,
         default_remote_dir: String,
     ) -> Self {

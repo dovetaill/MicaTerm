@@ -3,6 +3,30 @@
 
 use std::collections::HashSet;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarqueeModifierMode {
+    Replace,
+    Additive,
+    ToggleInvert,
+}
+
+impl From<gpui_kit::Modifiers> for MarqueeModifierMode {
+    fn from(mods: gpui_kit::Modifiers) -> Self {
+        let toggle = if cfg!(target_os = "macos") {
+            mods.platform
+        } else {
+            mods.control
+        };
+        if mods.shift {
+            Self::Additive
+        } else if toggle {
+            Self::ToggleInvert
+        } else {
+            Self::Replace
+        }
+    }
+}
+
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub struct ListSelection {
     selected: Vec<String>,
@@ -89,6 +113,34 @@ impl ListSelection {
         }
     }
 
+    pub fn apply_marquee(
+        &mut self,
+        base: &ListSelection,
+        ordered_ids: &[String],
+        hit_ids: &[String],
+        mode: MarqueeModifierMode,
+    ) {
+        let mut included: HashSet<_> = hit_ids.iter().collect();
+        if mode != MarqueeModifierMode::Replace {
+            for id in &base.selected {
+                if !included.insert(id) && mode == MarqueeModifierMode::ToggleInvert {
+                    included.remove(id);
+                }
+            }
+        }
+        self.selected = ordered_ids
+            .iter()
+            .filter(|id| included.remove(id))
+            .cloned()
+            .collect();
+        self.anchor = base
+            .anchor
+            .as_ref()
+            .filter(|id| mode != MarqueeModifierMode::Replace && self.contains(id))
+            .cloned()
+            .or_else(|| self.selected.first().cloned());
+    }
+
     /// Prepares selection when right-clicking `id`:
     /// - If `id` is already part of the current selection, preserves the multi-selection intact.
     /// - Otherwise switches selection exclusively to `id`.
@@ -98,12 +150,16 @@ impl ListSelection {
         }
     }
 
+    pub(super) fn selected_set(&self) -> HashSet<&str> {
+        self.selected.iter().map(String::as_str).collect()
+    }
+
     /// Returns currently selected IDs sorted in `ordered_ids` visual order (ignoring stale IDs).
     pub fn ordered_selected(&self, ordered_ids: &[String]) -> Vec<String> {
         if self.selected.is_empty() {
             return Vec::new();
         }
-        let active: HashSet<&str> = self.selected.iter().map(String::as_str).collect();
+        let active = self.selected_set();
         let mut seen = HashSet::with_capacity(active.len());
         ordered_ids
             .iter()
@@ -132,6 +188,35 @@ mod tests {
 
     fn ids(slice: &[&str]) -> Vec<String> {
         slice.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn marquee_uses_the_press_snapshot_and_keeps_visual_order_and_anchor() {
+        use MarqueeModifierMode::*;
+        let order = ids(&["a", "b", "c", "b", "d"]);
+        let mut base = ListSelection::default();
+        base.select_only("d");
+        base.toggle("b");
+        let hits = ids(&["c", "a", "b", "c", "gone"]);
+        let mut sel = base.clone();
+        for (mode, expected, anchor) in [
+            (Replace, ids(&["a", "b", "c"]), "a"),
+            (Additive, ids(&["a", "b", "c", "d"]), "b"),
+            (ToggleInvert, ids(&["a", "c", "d"]), "a"),
+        ] {
+            for _ in 0..2 {
+                sel.apply_marquee(&base, &order, &hits, mode);
+                assert_eq!(sel.selected, expected);
+                assert_eq!(sel.anchor.as_deref(), Some(anchor));
+            }
+            sel.apply_marquee(&base, &order, &[], mode);
+            if mode == Replace {
+                assert!(sel.is_empty() && sel.anchor.is_none());
+            } else {
+                assert_eq!(sel.selected, ids(&["b", "d"]));
+                assert_eq!(sel.anchor, base.anchor);
+            }
+        }
     }
 
     #[test]

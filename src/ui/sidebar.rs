@@ -1,24 +1,21 @@
-//! Denoised, optional macOS Sequoia / Rex-aligned compact left sidebar (`Cmd+B` / `Ctrl+Shift+B`).
-//!
-//! Default workspace starts clean and sidebar-free (`VaultView` + Command Palette + Toolbar Popovers).
-//! When toggled open by users who want a pinned compact list alongside terminals, this sidebar uses
-//! quiet monochrome iconography, no permanent trailing `Play` clutter, and shares batch/broadcast
-//! capabilities with `VaultView`.
+//! Floating workspace drawer for hosts, snippets and credentials.
+
+use std::{cell::Cell, rc::Rc};
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _,
+    ActiveTheme as _, Icon, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputState},
-    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
     scroll::ScrollableElement as _,
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, RenderOnce, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Window, div, px,
+    AnyElement, App, ClipboardItem, Context, DismissEvent, Entity, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 use crate::domain::{FlatHostRow, KeychainEntry, KeychainKind, SnippetItem};
@@ -140,6 +137,11 @@ fn render_sidebar_header(
     let ws_create_key = workspace.clone();
     let ws_gen_key = workspace.clone();
 
+    let popup_ws = workspace.downgrade();
+    let popup_changed = move |open: &bool, window: &mut Window, cx: &mut App| {
+        let _ = popup_ws.update(cx, |ws, cx| ws.drawer_popup_changed(*open, window, cx));
+    };
+    let pinned = workspace.read(cx).drawer.pinned;
     let create_control = match section {
         SidebarSection::Hosts => Button::new("sidebar-create-host-menu")
             .tab_stop(false)
@@ -166,6 +168,7 @@ fn render_sidebar_header(
                         }),
                 )
             })
+            .on_open_change(popup_changed)
             .into_any_element(),
         SidebarSection::Snippets => Button::new("sidebar-create-snippet")
             .tab_stop(false)
@@ -203,6 +206,7 @@ fn render_sidebar_header(
                         }),
                 )
             })
+            .on_open_change(popup_changed)
             .into_any_element(),
     };
 
@@ -238,30 +242,84 @@ fn render_sidebar_header(
                     "凭据",
                     section == SidebarSection::Keys,
                     SidebarSection::Keys,
-                    workspace,
+                    workspace.clone(),
                     cx,
                 )),
         )
         .child(create_control)
+        .child(
+            Button::new("pin-left-drawer")
+                .tab_stop(false)
+                .ghost()
+                .xsmall()
+                .compact()
+                .selected(pinned)
+                .icon(if pinned {
+                    LucideIcon::PinOff
+                } else {
+                    LucideIcon::Pin
+                })
+                .accessibility_label("固定左侧快捷抽屉")
+                .tooltip(if pinned {
+                    "取消固定"
+                } else {
+                    "固定抽屉"
+                })
+                .on_click(move |_, window, cx| {
+                    workspace.update(cx, |ws, cx| ws.toggle_drawer_pin(window, cx))
+                }),
+        )
         .into_any_element()
 }
 
 impl RenderOnce for LeftSidebar {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let header = render_sidebar_header(self.workspace.clone(), self.section, cx);
-        let body = match self.section {
-            SidebarSection::Hosts => {
-                render_hosts_list(self.workspace, self.host_rows, self.selected_id, cx)
+        let filtered_empty = !self.workspace.read(cx).sidebar_query.trim().is_empty()
+            && match self.section {
+                SidebarSection::Hosts => self.host_rows.is_empty(),
+                SidebarSection::Snippets => self.snippets.is_empty(),
+                SidebarSection::Keys => self.keychain.is_empty(),
+            };
+        let body = if filtered_empty {
+            let ws = self.workspace;
+            let input = self.search_input.clone();
+            v_flex()
+                .py_10()
+                .gap_2()
+                .items_center()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child("未找到匹配项")
+                .child(
+                    Button::new("sidebar-clear-search")
+                        .ghost()
+                        .xsmall()
+                        .label("清空搜索")
+                        .on_click(move |_, window, cx| {
+                            input.update(cx, |input, cx| input.set_value("", window, cx));
+                            ws.update(cx, |ws, cx| {
+                                ws.sidebar_query.clear();
+                                cx.notify();
+                            });
+                        }),
+                )
+                .into_any_element()
+        } else {
+            match self.section {
+                SidebarSection::Hosts => {
+                    render_hosts_list(self.workspace, self.host_rows, self.selected_id, cx)
+                }
+                SidebarSection::Snippets => render_snippets_list(
+                    self.workspace,
+                    self.snippets,
+                    self.has_active_session,
+                    self.active_tab_ssh_count,
+                    self.all_connected_ssh_count,
+                    cx,
+                ),
+                SidebarSection::Keys => render_keys_list(self.workspace, self.keychain, cx),
             }
-            SidebarSection::Snippets => render_snippets_list(
-                self.workspace,
-                self.snippets,
-                self.has_active_session,
-                self.active_tab_ssh_count,
-                self.all_connected_ssh_count,
-                cx,
-            ),
-            SidebarSection::Keys => render_keys_list(self.workspace, self.keychain, cx),
         };
 
         v_flex()
@@ -270,7 +328,7 @@ impl RenderOnce for LeftSidebar {
             .border_1()
             .border_color(cx.theme().border)
             .overflow_hidden()
-            .bg(cx.theme().sidebar)
+            .bg(cx.theme().popover)
             .child(header)
             .child(
                 div().px_2p5().pb_2().child(
@@ -295,6 +353,30 @@ impl RenderOnce for LeftSidebar {
                     .child(body),
             )
     }
+}
+
+fn track_drawer_context_menu(
+    workspace: &Entity<MicaWorkspace>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) {
+    workspace.update(cx, |ws, cx| ws.drawer_popup_changed(true, window, cx));
+    let ws = workspace.downgrade();
+    let active = Rc::new(Cell::new(true));
+    let close = move |window: &mut Window, cx: &mut App| {
+        if active.replace(false) {
+            let _ = ws.update(cx, |ws, cx| ws.drawer_popup_changed(false, window, cx));
+        }
+    };
+    // A second right-click can replace this PopupMenu without a DismissEvent.
+    let on_release = close.clone();
+    cx.on_release_in(window, move |_, window, cx| on_release(window, cx))
+        .detach();
+    window
+        .subscribe(&cx.entity(), cx, move |_, _: &DismissEvent, window, cx| {
+            close(window, cx);
+        })
+        .detach();
 }
 
 #[inline(never)]
@@ -382,13 +464,15 @@ fn render_host_row(
                 if is_folder {
                     ws.toggle_folder(&id_click, cx);
                 } else if ev.click_count() >= 2 {
-                    ws.connect_host_in_new_tab(&id_click, window, cx);
+                    let opened = ws.connect_host_in_new_tab(&id_click, window, cx);
+                    ws.drawer.finish_action(opened);
                 } else {
                     cx.notify();
                 }
             });
         })
-        .context_menu(move |menu, _, _| {
+        .context_menu(move |menu, window, cx| {
+            track_drawer_context_menu(&ws_ctx, window, cx);
             if is_folder {
                 let w_tabs = ws_ctx.clone();
                 let fid_tabs = id_ctx.clone();
@@ -405,10 +489,12 @@ fn render_host_row(
                         .icon(LucideIcon::Layers)
                         .on_click(move |_, window, cx| {
                             w_tabs.update(cx, |ws, cx| {
-                                let expanded = ws
-                                    .hosts
-                                    .expand_host_ids(std::slice::from_ref(&fid_tabs));
-                                ws.connect_hosts_in_tabs(&expanded, window, cx);
+                                let opened = ws.connect_hosts_in_tabs(
+                                    std::slice::from_ref(&fid_tabs),
+                                    window,
+                                    cx,
+                                );
+                                ws.drawer.finish_action(opened);
                             });
                         }),
                 )
@@ -417,10 +503,12 @@ fn render_host_row(
                         .icon(LucideIcon::LayoutGrid)
                         .on_click(move |_, window, cx| {
                             w_grid.update(cx, |ws, cx| {
-                                let expanded = ws
-                                    .hosts
-                                    .expand_host_ids(std::slice::from_ref(&fid_grid));
-                                ws.connect_hosts_in_grid(&expanded, window, cx);
+                                let opened = ws.connect_hosts_in_grid(
+                                    std::slice::from_ref(&fid_grid),
+                                    window,
+                                    cx,
+                                );
+                                ws.drawer.finish_action(opened);
                             });
                         }),
                 )
@@ -474,7 +562,8 @@ fn render_host_row(
                         .icon(LucideIcon::Terminal)
                         .on_click(move |_, window, cx| {
                             w_conn.update(cx, |ws, cx| {
-                                ws.connect_host_in_new_tab(&hid1, window, cx)
+                                let opened = ws.connect_host_in_new_tab(&hid1, window, cx);
+                                ws.drawer.finish_action(opened);
                             });
                         }),
                 )
@@ -483,7 +572,8 @@ fn render_host_row(
                         .icon(LucideIcon::Columns2)
                         .on_click(move |_, window, cx| {
                             w_split.update(cx, |ws, cx| {
-                                ws.connect_host_in_split(&hid2, true, window, cx)
+                                let opened = ws.connect_host_in_split(&hid2, true, window, cx);
+                                ws.drawer.finish_action(opened);
                             });
                         }),
                 )
@@ -492,7 +582,8 @@ fn render_host_row(
                         .icon(LucideIcon::Rows2)
                         .on_click(move |_, window, cx| {
                             w_split_v.update(cx, |ws, cx| {
-                                ws.connect_host_in_split(&hid2v, false, window, cx)
+                                let opened = ws.connect_host_in_split(&hid2v, false, window, cx);
+                                ws.drawer.finish_action(opened);
                             });
                         }),
                 )
@@ -567,7 +658,7 @@ fn render_host_row(
                         .truncate()
                         .font_family(cx.theme().mono_font_family.clone())
                         .text_xs()
-                        .text_color(cx.theme().muted_foreground)
+                        .text_color(cx.theme().muted_foreground.opacity(0.88))
                         .child(row.subtitle)
                 })),
         )
@@ -660,16 +751,18 @@ fn render_snippet_row(
         .on_click(move |ev, window, cx| {
             if ev.click_count() >= 2 {
                 ws_dbl.update(cx, |ws, cx| {
-                    ws.run_snippet_to_scope(
+                    ws.send_snippet_to_scope(
                         &sid_dbl,
                         SnippetTargetScope::ActivePane,
+                        true,
                         window,
                         cx,
                     )
                 });
             }
         })
-        .context_menu(move |menu, _, _| {
+        .context_menu(move |menu, window, cx| {
+            track_drawer_context_menu(&ws_ctx, window, cx);
             let w1 = ws_ctx.clone();
             let id1 = sid_ctx.clone();
             let w2 = ws_ctx.clone();
@@ -690,9 +783,10 @@ fn render_snippet_row(
                     .disabled(!has_active_session)
                     .on_click(move |_, window, cx| {
                         w1.update(cx, |ws, cx| {
-                            ws.run_snippet_to_scope(
+                            ws.send_snippet_to_scope(
                                 &id1,
                                 SnippetTargetScope::ActivePane,
+                                true,
                                 window,
                                 cx,
                             )
@@ -700,21 +794,20 @@ fn render_snippet_row(
                     }),
             )
             .item(
-                PopupMenuItem::new(format!(
-                    "发送到本标签 SSH 分屏 ({active_tab_ssh_count})"
-                ))
-                .icon(LucideIcon::Columns2)
-                .disabled(active_tab_ssh_count == 0)
-                .on_click(move |_, window, cx| {
-                    w2.update(cx, |ws, cx| {
-                        ws.run_snippet_to_scope(
-                            &id2,
-                            SnippetTargetScope::ActiveTabSshPanes,
-                            window,
-                            cx,
-                        )
-                    });
-                }),
+                PopupMenuItem::new(format!("发送到本标签 SSH 分屏 ({active_tab_ssh_count})"))
+                    .icon(LucideIcon::Columns2)
+                    .disabled(active_tab_ssh_count == 0)
+                    .on_click(move |_, window, cx| {
+                        w2.update(cx, |ws, cx| {
+                            ws.send_snippet_to_scope(
+                                &id2,
+                                SnippetTargetScope::ActiveTabSshPanes,
+                                true,
+                                window,
+                                cx,
+                            )
+                        });
+                    }),
             )
             .item(
                 PopupMenuItem::new(format!(
@@ -724,9 +817,10 @@ fn render_snippet_row(
                 .disabled(all_connected_ssh_count == 0)
                 .on_click(move |_, window, cx| {
                     w3.update(cx, |ws, cx| {
-                        ws.run_snippet_to_scope(
+                        ws.send_snippet_to_scope(
                             &id3,
                             SnippetTargetScope::AllConnectedSsh,
+                            true,
                             window,
                             cx,
                         )
@@ -739,9 +833,10 @@ fn render_snippet_row(
                     .disabled(all_connected_ssh_count == 0 && !has_active_session)
                     .on_click(move |_, window, cx| {
                         w4.update(cx, |ws, cx| {
-                            ws.run_snippet_to_scope(
+                            ws.send_snippet_to_scope(
                                 &id4,
                                 SnippetTargetScope::ChooseSessions,
+                                true,
                                 window,
                                 cx,
                             )
@@ -796,7 +891,7 @@ fn render_snippet_row(
                         .truncate()
                         .font_family(cx.theme().mono_font_family.clone())
                         .text_xs()
-                        .text_color(cx.theme().muted_foreground)
+                        .text_color(cx.theme().muted_foreground.opacity(0.88))
                         .child(cmd_preview),
                 ),
         )
@@ -893,7 +988,8 @@ fn render_key_row(
                 });
             }
         })
-        .context_menu(move |menu, _, _| {
+        .context_menu(move |menu, window, cx| {
+            track_drawer_context_menu(&ws_ctx, window, cx);
             let w_e = ws_ctx.clone();
             let id_e = id_ctx.clone();
             let w_dep = ws_ctx.clone();
@@ -967,7 +1063,7 @@ fn render_key_row(
                     div()
                         .truncate()
                         .text_xs()
-                        .text_color(cx.theme().muted_foreground)
+                        .text_color(cx.theme().muted_foreground.opacity(0.88))
                         .child(subtitle),
                 ),
         )
