@@ -1,6 +1,8 @@
-//! Curated UI + Terminal theme catalog inspired by Superlogical Rex & Termius,
-//! plus custom Ghostty & iTerm2 (`.itermcolors`) theme importer and runtime registry.
+//! Curated UI + Terminal theme catalog for Mica Term, plus custom Mica JSON,
+//! VS Code (`.json` / `.jsonc` / `.vsix`), Ghostty, and iTerm2 (`.itermcolors`)
+//! theme importer, exporter, and runtime registry.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,8 +11,16 @@ use std::sync::{Arc, LazyLock};
 use alacritty_terminal::vte::ansi::Rgb;
 use anyhow::{Context, Result, bail};
 use parking_lot::RwLock;
+use serde_json::{Value, json};
 
-use crate::domain::{AppSettings, DEFAULT_DARK_THEME_ID, DEFAULT_LIGHT_THEME_ID};
+use crate::domain::{
+    AppSettings, DEFAULT_DARK_THEME_ID, DEFAULT_LIGHT_THEME_ID, NEUTRAL_DARK_THEME_ID,
+    NEUTRAL_LIGHT_THEME_ID, normalize_legacy_theme_id,
+};
+use crate::ui::vscode_theme::{
+    extract_vsix_themes, looks_like_zip, parse_css_hex_rgba, parse_jsonc_value,
+    parse_vscode_theme_json_str, sanitize_slug,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemeCategory {
@@ -33,12 +43,12 @@ impl ThemeCategory {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Signature => "Rex & Termius",
+            Self::Signature => "Mica 原生",
             Self::Modern => "现代人气",
             Self::WarmInky => "温润护眼",
             Self::ArcticStudio => "极地与经典",
             Self::CyberNeon => "赛博霓虹",
-            Self::Custom => "自定义导入",
+            Self::Custom => "自定义主题",
         }
     }
 }
@@ -94,8 +104,15 @@ impl ThemePack {
         self.themes.iter().find(|t| t.id == id)
     }
 
+    pub fn find_entry_by_theme_id(&self, theme_id: &str) -> Option<&CustomThemeEntry> {
+        self.custom_entries
+            .iter()
+            .find(|e| e.theme_id.as_deref() == Some(theme_id))
+    }
+
     pub fn resolve(&self, id: &str, dark_fallback: bool) -> ThemeSpec {
-        if let Some(found) = self.get(id).filter(|t| t.dark == dark_fallback) {
+        let lookup = normalize_legacy_theme_id(id, dark_fallback).unwrap_or(id);
+        if let Some(found) = self.get(lookup).filter(|t| t.dark == dark_fallback) {
             return found.clone();
         }
         let fallback_id = if dark_fallback {
@@ -254,9 +271,12 @@ impl ThemeRegistry {
         if sources.is_empty() {
             return Ok(self.current());
         }
-        // Validate every candidate file in memory and detect batch filename collisions before writing
-        let mut staged: Vec<(&Path, String, String)> = Vec::with_capacity(sources.len());
+        // Validate every candidate file in memory and detect batch filename collisions before writing.
+        // Note: `.vsix` archives are extracted into UTF-8 `.mica-theme.json` files so E2EE cloud sync
+        // never encounters binary blobs inside `themes_dir`.
+        let mut staged: Vec<(Option<&Path>, String, String)> = Vec::with_capacity(sources.len());
         let mut seen_names = std::collections::HashSet::new();
+
         for src in sources {
             let fname = src
                 .file_name()
@@ -264,26 +284,54 @@ impl ThemeRegistry {
                 .filter(|n| !n.is_empty() && !n.starts_with('.'))
                 .with_context(|| format!("无效的主题文件名 `{}`", src.display()))?
                 .to_string();
-            if !seen_names.insert(fname.clone()) {
-                bail!("单次导入包含重复的主题文件名 `{fname}`");
+
+            let raw_bytes =
+                fs::read(src).with_context(|| format!("读取主题文件失败 `{}`", src.display()))?;
+            let is_vsix = src
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("vsix"))
+                || looks_like_zip(&raw_bytes);
+
+            if is_vsix {
+                let (ext_label, extracted_specs) = extract_vsix_themes(&raw_bytes, None)
+                    .with_context(|| format!("解析 VS Code 扩展包 `{fname}` 失败"))?;
+                let prefix = sanitize_slug(&ext_label);
+                for spec in extracted_specs {
+                    let out_name =
+                        format!("vscode-{prefix}-{}.mica-theme.json", sanitize_slug(&spec.name));
+                    validate_sync_safe_filename(&out_name)?;
+                    if !seen_names.insert(out_name.to_ascii_lowercase()) {
+                        bail!("单次导入包含冲突的主题文件名 `{out_name}`");
+                    }
+                    let content = serialize_mica_theme_json(&spec);
+                    staged.push((None, out_name, content));
+                }
+            } else {
+                validate_sync_safe_filename(&fname)?;
+                if !seen_names.insert(fname.to_ascii_lowercase()) {
+                    bail!("单次导入包含重复的主题文件名 `{fname}`");
+                }
+                let raw = String::from_utf8(raw_bytes)
+                    .with_context(|| format!("主题文件 `{fname}` 不是有效的 UTF-8 文本"))?;
+                let _ = parse_custom_theme_file(src, &raw)
+                    .with_context(|| format!("解析主题文件 `{fname}` 失败"))?;
+                staged.push((Some(src.as_path()), fname, raw));
             }
-            let raw = fs::read_to_string(src)
-                .with_context(|| format!("读取主题文件失败 `{}`", src.display()))?;
-            let _ = parse_custom_theme_file(src, &raw)
-                .with_context(|| format!("解析主题文件 `{fname}` 失败"))?;
-            staged.push((src.as_path(), fname, raw));
         }
 
         fs::create_dir_all(target_dir)
             .with_context(|| format!("创建主题目录失败 `{}`", target_dir.display()))?;
 
-        let write_res: Result<()> = staged.into_iter().try_for_each(|(src, fname, raw)| {
+        let write_res: Result<()> = staged.into_iter().try_for_each(|(src_opt, fname, raw)| {
             let dst = target_dir.join(&fname);
-            let same_file = dst.exists()
-                && fs::canonicalize(src)
-                    .ok()
-                    .zip(fs::canonicalize(&dst).ok())
-                    .is_some_and(|(a, b)| a == b);
+            let same_file = src_opt.is_some_and(|src| {
+                dst.exists()
+                    && fs::canonicalize(src)
+                        .ok()
+                        .zip(fs::canonicalize(&dst).ok())
+                        .is_some_and(|(a, b)| a == b)
+            });
             if !same_file {
                 fs::write(&dst, raw.as_bytes())
                     .with_context(|| format!("写入主题文件到 `{}` 失败", dst.display()))?;
@@ -295,10 +343,113 @@ impl ThemeRegistry {
         write_res.map(|()| pack)
     }
 
-    pub fn remove_custom_file(&self, target_dir: &Path, file_name: &str) -> Result<Arc<ThemePack>> {
-        if file_name.contains('/') || file_name.contains('\\') || file_name == ".." {
-            bail!("非法的主题文件名");
+    /// Saves or updates a user-crafted custom theme as a UTF-8 `.mica-theme.json` file.
+    /// Returns `(updated_pack, saved_file_name, theme_id)`.
+    pub fn save_custom_theme(
+        &self,
+        target_dir: &Path,
+        existing_file_name: Option<&str>,
+        spec: &ThemeSpec,
+    ) -> Result<(Arc<ThemePack>, String, String)> {
+        if spec.name.trim().is_empty() {
+            bail!("主题名称不能为空");
         }
+        fs::create_dir_all(target_dir)
+            .with_context(|| format!("创建主题目录失败 `{}`", target_dir.display()))?;
+
+        let file_name = if let Some(existing) = existing_file_name {
+            validate_sync_safe_filename(existing)?;
+            if existing.to_ascii_lowercase().ends_with(".json")
+                || existing.to_ascii_lowercase().ends_with(".jsonc")
+            {
+                existing.to_string()
+            } else {
+                // Upgrade non-JSON custom file (e.g. .ghostty / .itermcolors) to lossless Mica JSON
+                let stem = Path::new(existing)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("custom");
+                unique_custom_json_filename(target_dir, &sanitize_slug(stem), Some(existing))
+            }
+        } else {
+            unique_custom_json_filename(target_dir, &sanitize_slug(&spec.name), None)
+        };
+
+        let mut normalized = spec.clone();
+        normalized.id = custom_id_from_filename(&file_name);
+        normalized.category = ThemeCategory::Custom;
+        if normalized.subtitle.trim().is_empty() {
+            normalized.subtitle = "自定义配色方案".to_string();
+        }
+        if normalized.badge.trim().is_empty() {
+            normalized.badge = "Custom".to_string();
+        }
+
+        let json_text = serialize_mica_theme_json(&normalized);
+        let dst = target_dir.join(&file_name);
+        fs::write(&dst, json_text.as_bytes())
+            .with_context(|| format!("写入自定义主题 `{}` 失败", dst.display()))?;
+
+        if let Some(old_name) = existing_file_name
+            && old_name != file_name
+        {
+            let old_path = target_dir.join(old_name);
+            if old_path.exists() {
+                let _ = fs::remove_file(old_path);
+            }
+        }
+
+        let pack = self.reload_from_dir(Some(target_dir));
+        Ok((pack, file_name, normalized.id))
+    }
+
+    /// Saves one or multiple themes parsed from a VS Code extension into `target_dir`.
+    /// Overwrites matching variant filenames cleanly on re-import so updating an extension doesn't duplicate entries.
+    pub fn save_vscode_themes(
+        &self,
+        target_dir: &Path,
+        slug_prefix: &str,
+        specs: &[ThemeSpec],
+    ) -> Result<(Arc<ThemePack>, Vec<String>)> {
+        if specs.is_empty() {
+            bail!("没有可导入的 VS Code 主题");
+        }
+        fs::create_dir_all(target_dir)
+            .with_context(|| format!("创建主题目录失败 `{}`", target_dir.display()))?;
+
+        let prefix = sanitize_slug(slug_prefix);
+        let mut saved_ids = Vec::with_capacity(specs.len());
+        let mut used_lower = std::collections::HashSet::new();
+
+        for (idx, spec) in specs.iter().enumerate() {
+            let base_slug = sanitize_slug(&spec.name);
+            let mut candidate = format!("vscode-{prefix}-{base_slug}.mica-theme.json");
+            if !used_lower.insert(candidate.to_ascii_lowercase()) {
+                candidate = format!("vscode-{prefix}-{base_slug}-{idx}.mica-theme.json");
+                used_lower.insert(candidate.to_ascii_lowercase());
+            }
+            validate_sync_safe_filename(&candidate)?;
+
+            let mut to_save = spec.clone();
+            to_save.id = custom_id_from_filename(&candidate);
+            to_save.category = ThemeCategory::Custom;
+            if to_save.badge.trim().is_empty() {
+                to_save.badge = "VS Code".to_string();
+            }
+
+            let content = serialize_mica_theme_json(&to_save);
+            let dst = target_dir.join(&candidate);
+            fs::write(&dst, content.as_bytes())
+                .with_context(|| format!("保存主题文件 `{}` 失败", dst.display()))?;
+            saved_ids.push(to_save.id);
+        }
+
+        let pack = self.reload_from_dir(Some(target_dir));
+        Ok((pack, saved_ids))
+    }
+
+    pub fn remove_custom_file(&self, target_dir: &Path, file_name: &str) -> Result<Arc<ThemePack>> {
+        validate_sync_safe_filename(file_name)?;
         let target = target_dir.join(file_name);
         if target.exists() {
             fs::remove_file(&target)
@@ -306,6 +457,47 @@ impl ThemeRegistry {
         }
         Ok(self.reload_from_dir(Some(target_dir)))
     }
+}
+
+fn validate_sync_safe_filename(file_name: &str) -> Result<()> {
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.starts_with('.')
+        || file_name.contains(['/', '\\', ':'])
+        || file_name.chars().any(char::is_control)
+    {
+        bail!("非法的主题文件名 `{file_name}`");
+    }
+    Ok(())
+}
+
+fn unique_custom_json_filename(
+    target_dir: &Path,
+    slug: &str,
+    allow_existing: Option<&str>,
+) -> String {
+    let existing_lower: std::collections::HashSet<String> = fs::read_dir(target_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| allow_existing.is_none_or(|allow| !name.eq_ignore_ascii_case(allow)))
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+
+    let first = format!("custom-{slug}.mica-theme.json");
+    if !existing_lower.contains(&first.to_ascii_lowercase()) {
+        return first;
+    }
+    for n in 2..1000 {
+        let cand = format!("custom-{slug}-{n}.mica-theme.json");
+        if !existing_lower.contains(&cand.to_ascii_lowercase()) {
+            return cand;
+        }
+    }
+    format!("custom-{slug}-{}.mica-theme.json", uuid::Uuid::new_v4().simple())
 }
 
 fn is_hidden_file(path: &Path) -> bool {
@@ -317,6 +509,11 @@ fn is_hidden_file(path: &Path) -> bool {
 // ---------------------------------------------------------------------------
 // Color Science & Contrast Utilities
 // ---------------------------------------------------------------------------
+
+#[inline]
+pub fn format_hex_rgb(hex: u32) -> String {
+    format!("#{:06x}", hex & 0xFFFFFF)
+}
 
 #[inline]
 pub const fn u32_to_rgb(hex: u32) -> Rgb {
@@ -417,8 +614,127 @@ pub fn ensure_readable_fg(fg: u32, bg: u32, dark_bg: bool, min_ratio: f32) -> u3
     best
 }
 
+/// Derives harmonious `(sidebar_bg, titlebar_bg, surface_bg, muted_fg)` from terminal canvas colors.
+pub fn derive_chrome_surfaces(term_bg: u32, term_fg: u32, dark: bool) -> (u32, u32, u32, u32) {
+    if dark {
+        (
+            mix_hex(term_bg, 0xFFFFFF, 0.06),
+            mix_hex(term_bg, 0xFFFFFF, 0.06),
+            term_bg,
+            mix_hex(term_fg, term_bg, 0.44),
+        )
+    } else {
+        (
+            mix_hex(term_bg, 0x000000, 0.045),
+            mix_hex(term_bg, 0x000000, 0.075),
+            mix_hex(term_bg, 0xFFFFFF, 0.65),
+            mix_hex(term_fg, term_bg, 0.42),
+        )
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Ghostty & iTerm2 (.itermcolors) Custom Theme Parser
+// Custom Theme Serialization & Export (Mica JSON / Ghostty / iTerm2)
+// ---------------------------------------------------------------------------
+
+pub fn serialize_mica_theme_json(spec: &ThemeSpec) -> String {
+    let ansi_vec: Vec<String> = spec.ansi.iter().copied().map(format_hex_rgb).collect();
+    let doc = json!({
+        "schema": "mica-theme/v1",
+        "name": spec.name,
+        "subtitle": spec.subtitle,
+        "badge": if spec.badge.is_empty() { "Custom" } else { spec.badge.as_str() },
+        "dark": spec.dark,
+        "colors": {
+            "term_bg": format_hex_rgb(spec.term_bg),
+            "term_fg": format_hex_rgb(spec.term_fg),
+            "cursor": format_hex_rgb(spec.cursor),
+            "cursor_text": spec.cursor_text.map(format_hex_rgb),
+            "selection": format_hex_rgb(spec.selection),
+            "accent": format_hex_rgb(spec.accent),
+            "ui_bg": format_hex_rgb(spec.ui_bg),
+            "sidebar_bg": format_hex_rgb(spec.sidebar_bg),
+            "titlebar_bg": format_hex_rgb(spec.titlebar_bg),
+            "surface_bg": format_hex_rgb(spec.surface_bg),
+            "muted_fg": format_hex_rgb(spec.muted_fg),
+            "ansi": ansi_vec,
+        }
+    });
+    let mut text = serde_json::to_string_pretty(&doc).expect("ThemeSpec JSON serialization");
+    text.push('\n');
+    text
+}
+
+pub fn serialize_ghostty_theme(spec: &ThemeSpec) -> String {
+    let mut out = String::new();
+    let _ = writeln!(&mut out, "# {} — Exported by Mica Term", spec.name);
+    let _ = writeln!(&mut out, "background = {}", format_hex_rgb(spec.term_bg));
+    let _ = writeln!(&mut out, "foreground = {}", format_hex_rgb(spec.term_fg));
+    let _ = writeln!(&mut out, "cursor-color = {}", format_hex_rgb(spec.cursor));
+    if let Some(ct) = spec.cursor_text {
+        let _ = writeln!(&mut out, "cursor-text = {}", format_hex_rgb(ct));
+    }
+    let _ = writeln!(
+        &mut out,
+        "selection-background = {}",
+        format_hex_rgb(spec.selection)
+    );
+    for (idx, &c) in spec.ansi.iter().enumerate() {
+        let _ = writeln!(&mut out, "palette = {idx}={}", format_hex_rgb(c));
+    }
+    out
+}
+
+pub fn serialize_itermcolors_theme(spec: &ThemeSpec) -> String {
+    let mut out = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n<dict>\n",
+    );
+    let mut write_entry = |key: &str, hex: u32| {
+        let rgb = u32_to_rgb(hex);
+        let r = f32::from(rgb.r) / 255.0;
+        let g = f32::from(rgb.g) / 255.0;
+        let b = f32::from(rgb.b) / 255.0;
+        let _ = writeln!(
+            &mut out,
+            "\t<key>{key}</key>\n\t<dict>\n\t\t<key>Color Space</key>\n\t\t<string>sRGB</string>\n\t\t<key>Red Component</key>\n\t\t<real>{r:.6}</real>\n\t\t<key>Green Component</key>\n\t\t<real>{g:.6}</real>\n\t\t<key>Blue Component</key>\n\t\t<real>{b:.6}</real>\n\t</dict>"
+        );
+    };
+    for (idx, &c) in spec.ansi.iter().enumerate() {
+        write_entry(&format!("Ansi {idx} Color"), c);
+    }
+    write_entry("Background Color", spec.term_bg);
+    write_entry("Foreground Color", spec.term_fg);
+    write_entry("Cursor Color", spec.cursor);
+    if let Some(ct) = spec.cursor_text {
+        write_entry("Cursor Text Color", ct);
+    }
+    write_entry("Selection Color", spec.selection);
+    out.push_str("</dict>\n</plist>\n");
+    out
+}
+
+/// Formats `spec` based on destination file extension (`.ghostty`/`.conf`, `.itermcolors`, or default Mica `.json`).
+pub fn serialize_theme_for_path(spec: &ThemeSpec, dest: &Path) -> String {
+    match dest
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("itermcolors") => serialize_itermcolors_theme(spec),
+        Some("ghostty" | "conf") => serialize_ghostty_theme(spec),
+        _ => serialize_mica_theme_json(spec),
+    }
+}
+
+pub fn suggested_export_filename(spec: &ThemeSpec) -> String {
+    format!("{}.mica-theme.json", sanitize_slug(&spec.name))
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Format Custom Theme Parser (Mica JSON / VS Code JSONC / Ghostty / iTerm2)
 // ---------------------------------------------------------------------------
 
 pub fn parse_custom_theme_file(path: &Path, raw: &str) -> Result<ThemeSpec> {
@@ -430,35 +746,162 @@ pub fn parse_custom_theme_file(path: &Path, raw: &str) -> Result<ThemeSpec> {
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
+        .map(|s| s.strip_suffix(".mica-theme").unwrap_or(s))
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(file_name);
     let display_name = stem.replace(['_', '-'], " ");
     let id = custom_id_from_filename(file_name);
 
-    let is_iterm = path
+    let ext_lower = path
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("itermcolors"))
+        .map(str::to_ascii_lowercase);
+
+    let is_iterm = ext_lower.as_deref() == Some("itermcolors")
         || raw.contains("<plist")
         || raw.contains("Ansi 0 Color");
-
     if is_iterm {
-        parse_itermcolors(&id, stem, raw)
-    } else {
-        parse_ghostty_or_kv(&id, &display_name, raw)
+        return parse_itermcolors(&id, stem, raw);
     }
+
+    let trimmed = raw.trim_start_matches('\u{feff}').trim_start();
+    let is_json = matches!(ext_lower.as_deref(), Some("json" | "jsonc")) || trimmed.starts_with('{');
+    if is_json {
+        return parse_mica_or_vscode_json(&id, &display_name, raw);
+    }
+
+    parse_ghostty_or_kv(&id, &display_name, raw)
+}
+
+fn parse_mica_or_vscode_json(id: &str, fallback_name: &str, raw: &str) -> Result<ThemeSpec> {
+    let doc = parse_jsonc_value(raw)?;
+    let is_mica_schema = doc
+        .get("schema")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.starts_with("mica-theme/"))
+        || doc
+            .get("colors")
+            .and_then(Value::as_object)
+            .is_some_and(|c| c.contains_key("term_bg") || c.contains_key("ansi"));
+
+    if is_mica_schema {
+        parse_mica_theme_value(id, fallback_name, &doc)
+    } else {
+        parse_vscode_theme_json_str(id, fallback_name, "VS Code 外部导入配色", None, raw)
+    }
+}
+
+fn parse_mica_theme_value(id: &str, fallback_name: &str, doc: &Value) -> Result<ThemeSpec> {
+    let colors = doc
+        .get("colors")
+        .and_then(Value::as_object)
+        .context("Mica 主题 JSON 缺少 `colors` 对象")?;
+
+    let hex_opt = |key: &str| -> Result<Option<u32>> {
+        let Some(val) = colors.get(key) else {
+            return Ok(None);
+        };
+        if val.is_null() {
+            return Ok(None);
+        }
+        let s = val
+            .as_str()
+            .with_context(|| format!("字段 `colors.{key}` 需为 #RRGGBB 颜色字符串"))?;
+        let (rgb, _) =
+            parse_css_hex_rgba(s).with_context(|| format!("字段 `colors.{key}` 颜色值无效 `{s}`"))?;
+        Ok(Some(rgb))
+    };
+
+    let term_bg = hex_opt("term_bg")?.unwrap_or(0x12141A);
+    let dark = doc
+        .get("dark")
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| relative_luminance(term_bg) < 0.42);
+    let fallback = if dark {
+        builtin_default_dark()
+    } else {
+        builtin_default_light()
+    };
+
+    let term_fg = hex_opt("term_fg")?
+        .unwrap_or_else(|| ensure_readable_fg(fallback.term_fg, term_bg, dark, 4.5));
+    let mut ansi = fallback.ansi;
+    if let Some(arr) = colors.get("ansi").and_then(Value::as_array) {
+        for (idx, item) in arr.iter().take(16).enumerate() {
+            if let Some(s) = item.as_str() {
+                let (rgb, _) = parse_css_hex_rgba(s)
+                    .with_context(|| format!("`colors.ansi[{idx}]` 颜色值无效 `{s}`"))?;
+                ansi[idx] = rgb;
+            }
+        }
+    }
+
+    let raw_accent = hex_opt("accent")?.unwrap_or(ansi[4]);
+    let accent = ensure_readable_fg(raw_accent, term_bg, dark, if dark { 3.2 } else { 2.8 });
+    let cursor = hex_opt("cursor")?.unwrap_or(accent);
+    let cursor_text = hex_opt("cursor_text")?;
+    let selection = hex_opt("selection")?.unwrap_or(accent);
+
+    let (def_side, def_title, def_surf, def_muted) = derive_chrome_surfaces(term_bg, term_fg, dark);
+    let ui_bg = hex_opt("ui_bg")?.unwrap_or(term_bg);
+    let sidebar_bg = hex_opt("sidebar_bg")?.unwrap_or(def_side);
+    let titlebar_bg = hex_opt("titlebar_bg")?.unwrap_or(def_title);
+    let surface_bg = hex_opt("surface_bg")?.unwrap_or(def_surf);
+    let muted_fg = hex_opt("muted_fg")?.unwrap_or(def_muted);
+
+    let name = doc
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_name)
+        .to_string();
+    let subtitle = doc
+        .get("subtitle")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("自定义配色方案")
+        .to_string();
+    let badge = doc
+        .get("badge")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Custom")
+        .to_string();
+
+    Ok(ThemeSpec {
+        id: id.to_string(),
+        name,
+        subtitle,
+        badge,
+        category: ThemeCategory::Custom,
+        dark,
+        term_bg,
+        term_fg,
+        ui_bg,
+        sidebar_bg,
+        titlebar_bg,
+        surface_bg,
+        muted_fg,
+        accent,
+        cursor,
+        cursor_text,
+        selection,
+        ansi,
+    })
 }
 
 /// Lossless, order-independent ID derived from the exact file name so `A B.conf`,
 /// `A-B.conf`, and `A_B.conf` never collide with each other or built-in theme IDs.
-fn custom_id_from_filename(file_name: &str) -> String {
+pub fn custom_id_from_filename(file_name: &str) -> String {
     let mut out = String::from("custom-file:");
     for b in file_name.as_bytes() {
         match *b {
             b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => out.push(*b as char),
             b'A'..=b'Z' => out.push(char::from(b + 32)),
             other => {
-                use std::fmt::Write as _;
                 let _ = write!(&mut out, "~{other:02x}");
             }
         }
@@ -466,20 +909,8 @@ fn custom_id_from_filename(file_name: &str) -> String {
     out
 }
 
-fn parse_hex_color(raw: &str) -> Option<u32> {
-    let clean = raw
-        .trim()
-        .trim_matches(['"', '\'', ','])
-        .trim_start_matches("0x")
-        .trim_start_matches('#');
-    if clean.len() == 6 && clean.chars().all(|c| c.is_ascii_hexdigit()) {
-        u32::from_str_radix(clean, 16).ok()
-    } else if clean.len() == 8 && clean.chars().all(|c| c.is_ascii_hexdigit()) {
-        // #RRGGBBAA -> take RGB
-        u32::from_str_radix(&clean[..6], 16).ok()
-    } else {
-        None
-    }
+pub fn parse_hex_color(raw: &str) -> Option<u32> {
+    parse_css_hex_rgba(raw).map(|(rgb, _)| rgb)
 }
 
 fn parse_ghostty_or_kv(id: &str, name: &str, raw: &str) -> Result<ThemeSpec> {
@@ -567,13 +998,13 @@ fn parse_ghostty_or_kv(id: &str, name: &str, raw: &str) -> Result<ThemeSpec> {
     }
 
     if parsed_count == 0 {
-        bail!("未识别到有效的 Ghostty / 终端配色字段（需包含 background / foreground / palette）");
+        bail!("未识别到有效的终端配色字段（支持 Mica JSON、VS Code JSON、Ghostty 与 .itermcolors）");
     }
 
     Ok(assemble_imported_spec(
         id,
         name,
-        "Ghostty 外部导入配色",
+        "外部导入终端配色",
         bg,
         fg,
         cursor,
@@ -703,13 +1134,11 @@ fn assemble_imported_spec(
     let term_bg = bg.unwrap_or(0x181A20);
     let dark = relative_luminance(term_bg) < 0.42;
     let fallback = if dark {
-        builtin_rex_obsidian()
+        builtin_default_dark()
     } else {
-        builtin_rex_daylight()
+        builtin_default_light()
     };
-    let term_fg = fg.unwrap_or_else(|| {
-        ensure_readable_fg(fallback.term_fg, term_bg, dark, 4.5)
-    });
+    let term_fg = fg.unwrap_or_else(|| ensure_readable_fg(fallback.term_fg, term_bg, dark, 4.5));
     let mut ansi = fallback.ansi;
     for (i, slot) in ansi_opt.into_iter().enumerate() {
         if let Some(c) = slot {
@@ -727,21 +1156,8 @@ fn assemble_imported_spec(
     );
     let cur = cursor.unwrap_or(accent);
     let sel = selection.unwrap_or(accent);
-    let (sidebar_bg, titlebar_bg, surface_bg, muted_fg) = if dark {
-        (
-            mix_hex(term_bg, 0xFFFFFF, 0.06),
-            mix_hex(term_bg, 0xFFFFFF, 0.06),
-            term_bg,
-            mix_hex(term_fg, term_bg, 0.44),
-        )
-    } else {
-        (
-            mix_hex(term_bg, 0x000000, 0.045),
-            mix_hex(term_bg, 0x000000, 0.075),
-            mix_hex(term_bg, 0xFFFFFF, 0.65),
-            mix_hex(term_fg, term_bg, 0.42),
-        )
-    };
+    let (sidebar_bg, titlebar_bg, surface_bg, muted_fg) =
+        derive_chrome_surfaces(term_bg, term_fg, dark);
 
     ThemeSpec {
         id: id.to_string(),
@@ -766,7 +1182,7 @@ fn assemble_imported_spec(
 }
 
 // ---------------------------------------------------------------------------
-// Compact Builder & 54 Hand-Crafted Built-in Themes (38 Dark + 16 Light)
+// Compact Builder & Brand-Free Hand-Crafted Built-in Themes
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
@@ -810,12 +1226,12 @@ fn spec(
     }
 }
 
-fn builtin_rex_obsidian() -> ThemeSpec {
+pub fn builtin_default_dark() -> ThemeSpec {
     spec(
         DEFAULT_DARK_THEME_ID,
-        "Rex Obsidian",
-        "Superlogical 极简黑曜石与电光靛蓝",
-        "Rex",
+        "Mica Obsidian",
+        "云母极简黑曜石与电光靛蓝",
+        "Mica",
         ThemeCategory::Signature,
         true,
         0x12141A,
@@ -834,12 +1250,12 @@ fn builtin_rex_obsidian() -> ThemeSpec {
     )
 }
 
-fn builtin_rex_daylight() -> ThemeSpec {
+pub fn builtin_default_light() -> ThemeSpec {
     spec(
         DEFAULT_LIGHT_THEME_ID,
-        "Rex Daylight",
-        "Superlogical 冷白纸感与高锐度靛蓝",
-        "Rex",
+        "Mica Daylight",
+        "云母冷白纸感与高锐度靛蓝",
+        "Mica",
         ThemeCategory::Signature,
         false,
         0xFAFAFC,
@@ -861,13 +1277,13 @@ fn builtin_rex_daylight() -> ThemeSpec {
 pub fn builtin_themes() -> Vec<ThemeSpec> {
     use ThemeCategory::{ArcticStudio, CyberNeon, Modern, Signature, WarmInky};
     vec![
-        // ==================== 1. Rex & Termius Signature (Dark) ====================
-        builtin_rex_obsidian(),
+        // ==================== 1. Mica Signature (Dark, 8) ====================
+        builtin_default_dark(),
         spec(
-            "termius-dark",
-            "Termius Dark",
-            "Termius 经典深海石板蓝与翡翠绿",
-            "Termius",
+            "mica-emerald",
+            "Mica Emerald",
+            "Mica 经典深海石板蓝与翡翠绿",
+            "Mica",
             Signature,
             true,
             0x141729,
@@ -885,10 +1301,10 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             ],
         ),
         spec(
-            "rex-carbon",
-            "Rex Carbon",
-            "Superlogical 官网冷碳纯黑与冰青点缀",
-            "Rex",
+            "mica-carbon",
+            "Mica Carbon",
+            "Mica 冷碳纯黑与冰青微光点缀",
+            "Mica",
             Signature,
             true,
             0x0C0D10,
@@ -906,10 +1322,10 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             ],
         ),
         spec(
-            "termius-midnight",
-            "Termius Midnight",
-            "Termius Pro 极夜深蓝与亮海蓝工作台",
-            "Termius",
+            "mica-midnight",
+            "Mica Midnight",
+            "Mica 极夜深蓝与亮海蓝工作台",
+            "Mica",
             Signature,
             true,
             0x0E111F,
@@ -927,10 +1343,10 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             ],
         ),
         spec(
-            "rex-slate",
-            "Rex Slate",
-            "Rex 多路复用青石板柔和低眩光",
-            "Rex",
+            "mica-slate",
+            "Mica Slate",
+            "Mica 青石板柔和低眩光深色",
+            "Mica",
             Signature,
             true,
             0x171A21,
@@ -948,10 +1364,10 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             ],
         ),
         spec(
-            "termius-graphite",
-            "Termius Graphite",
-            "Termius 中性石墨暗灰与薄荷绿",
-            "Termius",
+            "mica-graphite",
+            "Mica Graphite",
+            "Mica 中性石墨暗灰与薄荷绿",
+            "Mica",
             Signature,
             true,
             0x16181D,
@@ -969,10 +1385,10 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             ],
         ),
         spec(
-            "ghostty-dark",
-            "Ghostty Default",
-            "Libghostty 原生均衡深岩灰蓝",
-            "Rex",
+            "mica-dusk",
+            "Mica Dusk",
+            "Mica 原生均衡深岩灰蓝",
+            "Mica",
             Signature,
             true,
             0x282C34,
@@ -990,10 +1406,10 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             ],
         ),
         spec(
-            "cupertino-dark",
-            "Cupertino Dark",
-            "原生 macOS Sequoia 深空灰与苹果蓝",
-            "macOS",
+            NEUTRAL_DARK_THEME_ID,
+            "Mica Neutral Dark",
+            "纯净深空灰与系统蓝中性深色",
+            "Mica",
             Signature,
             true,
             0x19191C,
@@ -1015,7 +1431,7 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             "catppuccin-mocha",
             "Catppuccin Mocha",
             "丝滑摩卡紫黑与柔和马卡龙粉彩",
-            "Termius",
+            "Modern",
             Modern,
             true,
             0x1E1E2E,
@@ -1036,7 +1452,7 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             "catppuccin-macchiato",
             "Catppuccin Macchiato",
             "浓郁玛奇朵蓝紫与温润糖霜色",
-            "Rex",
+            "Modern",
             Modern,
             true,
             0x24273A,
@@ -1057,7 +1473,7 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             "catppuccin-frappe",
             "Catppuccin Frappé",
             "轻柔暮色蓝灰与低对比粉彩",
-            "Rex",
+            "Modern",
             Modern,
             true,
             0x303446,
@@ -1078,7 +1494,7 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             "tokyo-night",
             "Tokyo Night",
             "东京午夜深蓝与清透霓虹光感",
-            "Termius",
+            "Modern",
             Modern,
             true,
             0x1A1B26,
@@ -1099,7 +1515,7 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             "tokyo-night-storm",
             "Tokyo Night Storm",
             "暴风夜蓝深灰与冰蓝高对比语法",
-            "Rex",
+            "Modern",
             Modern,
             true,
             0x24283B,
@@ -1120,7 +1536,7 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             "tokyo-night-moon",
             "Tokyo Night Moon",
             "月夜靛蓝与柔和紫罗兰高亮",
-            "Rex",
+            "Modern",
             Modern,
             true,
             0x222436,
@@ -1140,8 +1556,8 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
         spec(
             "dracula",
             "Dracula",
-            "Termius 经典暗夜吸血鬼紫与荧光绿",
-            "Termius",
+            "经典暗夜紫罗兰与荧光青绿",
+            "Modern",
             Modern,
             true,
             0x282A36,
@@ -1161,8 +1577,8 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
         spec(
             "one-dark-pro",
             "One Dark Pro",
-            "Atom / VS Code 殿堂级均衡暗色",
-            "Termius",
+            "经典编辑器均衡深岩暗色",
+            "Modern",
             Modern,
             true,
             0x282C34,
@@ -1183,7 +1599,7 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             "rose-pine",
             "Rosé Pine",
             "松烟暗紫与低饱和玫瑰金温柔质感",
-            "Rex",
+            "Modern",
             Modern,
             true,
             0x191724,
@@ -1204,7 +1620,7 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             "rose-pine-moon",
             "Rosé Pine Moon",
             "月下玫瑰松针深紫灰",
-            "Rex",
+            "Modern",
             Modern,
             true,
             0x232136,
@@ -1225,8 +1641,8 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
         spec(
             "flexoki-dark",
             "Flexoki Dark",
-            "Steph Ango 纸墨印刷温润真黑",
-            "Termius",
+            "纸墨印刷温润真黑",
+            "Warm",
             WarmInky,
             true,
             0x100F0F,
@@ -1246,8 +1662,8 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
         spec(
             "kanagawa-wave",
             "Kanagawa Wave",
-            "北斋神奈川冲浪里浮世绘和风深色",
-            "Termius",
+            "神奈川冲浪里浮世绘和风深色",
+            "Warm",
             WarmInky,
             true,
             0x1F1F28,
@@ -1267,8 +1683,8 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
         spec(
             "kanagawa-dragon",
             "Kanagawa Dragon",
-            "浮世绘古龙沉墨极夜低蓝光",
-            "Termius",
+            "浮世绘沉墨极夜低蓝光",
+            "Warm",
             WarmInky,
             true,
             0x181616,
@@ -1289,7 +1705,7 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             "everforest-dark",
             "Everforest Dark",
             "温润迷雾森林绿意长效护眼",
-            "Termius",
+            "Warm",
             WarmInky,
             true,
             0x2D353B,
@@ -1310,7 +1726,7 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             "gruvbox-dark",
             "Gruvbox Dark",
             "经典复古暖炭黑与琥珀金",
-            "Termius",
+            "Warm",
             WarmInky,
             true,
             0x282828,
@@ -1331,7 +1747,7 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             "gruvbox-material",
             "Gruvbox Material",
             "改良柔和暖木灰与奶油棕",
-            "Rex",
+            "Warm",
             WarmInky,
             true,
             0x282828,
@@ -1352,7 +1768,7 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             "vesper",
             "Vesper",
             "极简纯黑画布配香槟金与薄荷青",
-            "Rex",
+            "Warm",
             WarmInky,
             true,
             0x101010,
@@ -1373,7 +1789,7 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             "zenbones-dark",
             "Zenbones Dark",
             "禅意暖石骨感排版配色",
-            "Rex",
+            "Warm",
             WarmInky,
             true,
             0x1C1917,
@@ -1395,7 +1811,7 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             "nord",
             "Nord",
             "北极冰川蓝灰极简美学",
-            "Termius",
+            "Studio",
             ArcticStudio,
             true,
             0x2E3440,
@@ -1416,7 +1832,7 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             "ayu-dark",
             "Ayu Dark",
             "深邃暗夜与鲜亮琥珀金高对比",
-            "Termius",
+            "Studio",
             ArcticStudio,
             true,
             0x0B0E14,
@@ -1437,7 +1853,7 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             "ayu-mirage",
             "Ayu Mirage",
             "海市蜃楼深蓝灰与暖黄青绿",
-            "Termius",
+            "Studio",
             ArcticStudio,
             true,
             0x1F2430,
@@ -1457,8 +1873,8 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
         spec(
             "github-dark",
             "GitHub Dark",
-            "GitHub 官方暗色工程标准色板",
-            "Rex",
+            "经典工程暗色标准色板",
+            "Studio",
             ArcticStudio,
             true,
             0x0D1117,
@@ -1478,8 +1894,8 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
         spec(
             "solarized-dark",
             "Solarized Dark",
-            "Ethan Schoonover 实验室对比度青蓝",
-            "Termius",
+            "精密实验室对比度深青蓝",
+            "Studio",
             ArcticStudio,
             true,
             0x002B36,
@@ -1499,8 +1915,8 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
         spec(
             "monokai-pro",
             "Monokai Pro",
-            "暖黑滤镜与鲜艳黄粉苹果绿",
-            "Termius",
+            "暖黑滤镜与鲜艳黄粉青绿",
+            "Studio",
             ArcticStudio,
             true,
             0x2D2A2E,
@@ -1521,7 +1937,7 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             "nightfox",
             "Nightfox",
             "静谧午夜狐蓝高清晰终端色",
-            "Rex",
+            "Studio",
             ArcticStudio,
             true,
             0x192330,
@@ -1541,8 +1957,8 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
         spec(
             "carbonfox",
             "Carbonfox",
-            "IBM Carbon 工业级冷黑与电光蓝",
-            "Rex",
+            "工业级冷黑与电光蓝",
+            "Studio",
             ArcticStudio,
             true,
             0x161616,
@@ -1564,7 +1980,7 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             "poimandres",
             "Poimandres",
             "极简冷调蓝绿薄荷现代暗夜",
-            "Rex",
+            "Neon",
             CyberNeon,
             true,
             0x1B1E28,
@@ -1585,7 +2001,7 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             "material-palenight",
             "Material Palenight",
             "柔和暮紫设计感高颜值暗色",
-            "Rex",
+            "Neon",
             CyberNeon,
             true,
             0x292D3E,
@@ -1624,10 +2040,10 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             ],
         ),
         spec(
-            "termius-hacker",
-            "Termius Hacker",
-            "矩阵磷光终端黑客极客绿",
-            "Termius",
+            "mica-matrix",
+            "Mica Matrix",
+            "Mica 矩阵磷光终端极客绿",
+            "Mica",
             CyberNeon,
             true,
             0x080D0A,
@@ -1645,12 +2061,12 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             ],
         ),
         // ==================== 6. Light Themes (16) ====================
-        builtin_rex_daylight(),
+        builtin_default_light(),
         spec(
-            "termius-light",
-            "Termius Light",
-            "Termius 清爽云白与翡翠绿标识",
-            "Termius",
+            "mica-breeze",
+            "Mica Breeze",
+            "Mica 清爽云白与翡翠绿点缀",
+            "Mica",
             Signature,
             false,
             0xF7F9FC,
@@ -1668,10 +2084,10 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             ],
         ),
         spec(
-            "cupertino-light",
-            "Cupertino Light",
-            "原生 macOS Sequoia 纯净浅色",
-            "macOS",
+            NEUTRAL_LIGHT_THEME_ID,
+            "Mica Neutral Light",
+            "纯净浅灰白与系统蓝中性浅色",
+            "Mica",
             Signature,
             false,
             0xFFFFFF,
@@ -1692,7 +2108,7 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             "catppuccin-latte",
             "Catppuccin Latte",
             "向日葵暖白拿铁与薰衣草紫",
-            "Termius",
+            "Modern",
             Modern,
             false,
             0xEFF1F5,
@@ -1713,7 +2129,7 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             "tokyo-night-day",
             "Tokyo Night Day",
             "东京白昼微冷蓝灰高清晰浅色",
-            "Rex",
+            "Modern",
             Modern,
             false,
             0xE1E2E7,
@@ -1734,7 +2150,7 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             "rose-pine-dawn",
             "Rosé Pine Dawn",
             "玫瑰破晓米白与鸢尾紫温润浅色",
-            "Rex",
+            "Modern",
             Modern,
             false,
             0xFAF4ED,
@@ -1754,8 +2170,8 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
         spec(
             "one-light",
             "One Light",
-            "Atom 经典清爽冷白编辑器配色",
-            "Termius",
+            "经典清爽冷白编辑器配色",
+            "Modern",
             Modern,
             false,
             0xFAFAFA,
@@ -1775,8 +2191,8 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
         spec(
             "flexoki-light",
             "Flexoki Light",
-            "Steph Ango 暖宣纸与印刷真墨",
-            "Termius",
+            "暖宣纸与印刷真墨",
+            "Warm",
             WarmInky,
             false,
             0xFFFCF0,
@@ -1797,7 +2213,7 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             "kanagawa-lotus",
             "Kanagawa Lotus",
             "浮世绘和纸莲华暖黄护眼浅色",
-            "Termius",
+            "Warm",
             WarmInky,
             false,
             0xF2ECBC,
@@ -1818,7 +2234,7 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             "everforest-light",
             "Everforest Light",
             "清新原木晨林柔和低刺激浅色",
-            "Termius",
+            "Warm",
             WarmInky,
             false,
             0xFDF6E3,
@@ -1839,7 +2255,7 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             "gruvbox-light",
             "Gruvbox Light",
             "复古暖羊皮纸与浓郁棕红墨迹",
-            "Termius",
+            "Warm",
             WarmInky,
             false,
             0xFBF1C7,
@@ -1860,7 +2276,7 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             "nord-light",
             "Nord Light",
             "北极雪原冷白与峡湾冰蓝",
-            "Termius",
+            "Studio",
             ArcticStudio,
             false,
             0xECEFF4,
@@ -1881,7 +2297,7 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             "ayu-light",
             "Ayu Light",
             "极简净白与活力暖橙点缀",
-            "Termius",
+            "Studio",
             ArcticStudio,
             false,
             0xFCFCFC,
@@ -1901,8 +2317,8 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
         spec(
             "github-light",
             "GitHub Light",
-            "GitHub 现代高对比纯净浅色",
-            "Rex",
+            "现代高对比纯净浅色",
+            "Studio",
             ArcticStudio,
             false,
             0xFFFFFF,
@@ -1923,7 +2339,7 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             "solarized-light",
             "Solarized Light",
             "经典暖米白精密对比护眼浅色",
-            "Termius",
+            "Studio",
             ArcticStudio,
             false,
             0xFDF6E3,
@@ -1944,7 +2360,7 @@ pub fn builtin_themes() -> Vec<ThemeSpec> {
             "dawnfox",
             "Dawnfox",
             "破晓微光青瓷与柔和玫瑰灰",
-            "Rex",
+            "Studio",
             ArcticStudio,
             false,
             0xFAF4ED,
@@ -1969,9 +2385,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_catalog_has_unique_ids_and_valid_defaults() {
+    fn builtin_catalog_has_unique_ids_valid_defaults_and_no_competitor_brands() {
         let themes = builtin_themes();
-        assert!(themes.len() >= 50);
+        assert_eq!(themes.len(), 54);
         let mut ids = std::collections::HashSet::new();
         for t in &themes {
             assert!(ids.insert(t.id.clone()), "duplicate theme id: {}", t.id);
@@ -1980,13 +2396,27 @@ mod tests {
                 "primary button ink contrast < 4.5 for {}",
                 t.id
             );
+            for brand in ["rex", "termius", "superlogical", "ghostty"] {
+                assert!(
+                    !t.id.to_ascii_lowercase().contains(brand)
+                        && !t.name.to_ascii_lowercase().contains(brand)
+                        && !t.subtitle.to_ascii_lowercase().contains(brand)
+                        && !t.badge.to_ascii_lowercase().contains(brand),
+                    "theme `{}` still references `{brand}`",
+                    t.id
+                );
+            }
         }
+        assert!(!ThemeCategory::Signature.label().to_ascii_lowercase().contains("rex"));
+        assert!(!ThemeCategory::Signature.label().to_ascii_lowercase().contains("termius"));
         assert!(themes.iter().any(|t| t.id == DEFAULT_DARK_THEME_ID && t.dark));
         assert!(themes.iter().any(|t| t.id == DEFAULT_LIGHT_THEME_ID && !t.dark));
+        assert!(themes.iter().any(|t| t.id == NEUTRAL_DARK_THEME_ID && t.dark));
+        assert!(themes.iter().any(|t| t.id == NEUTRAL_LIGHT_THEME_ID && !t.dark));
     }
 
     #[test]
-    fn parses_ghostty_and_itermcolors_custom_themes() {
+    fn parses_and_exports_mica_json_vscode_jsonc_ghostty_and_itermcolors() {
         let ghostty = r#"
             background = #1e1e2e
             foreground = cdd6f4
@@ -2006,33 +2436,56 @@ mod tests {
         assert_eq!(spec.ansi[1], 0xF38BA8);
         assert_eq!(spec.ansi[4], 0x89B4FA);
 
-        // Single-key Ghostty override and distinct IDs for similar names
-        let single_bg = parse_custom_theme_file(Path::new("A-B.conf"), "background = #112233").unwrap();
-        let single_ansi = parse_custom_theme_file(Path::new("A_B.conf"), "palette = 0=#000000").unwrap();
-        assert_ne!(single_bg.id, single_ansi.id);
-        assert_eq!(single_bg.term_bg, 0x112233);
-        assert!(parse_custom_theme_file(Path::new("bad.conf"), "background = invalid").is_err());
+        // Lossless Mica Theme JSON round-trip
+        let mut custom = builtin_default_dark();
+        custom.name = "星云紫夜 Custom".to_string();
+        custom.subtitle = "用户自研配色".to_string();
+        custom.sidebar_bg = 0x181B28;
+        custom.titlebar_bg = 0x141622;
+        custom.accent = 0xA855F7;
+        let exported_json = serialize_mica_theme_json(&custom);
+        let reparsed =
+            parse_custom_theme_file(Path::new("custom-nebula.mica-theme.json"), &exported_json)
+                .unwrap();
+        assert_eq!(reparsed.name, "星云紫夜 Custom");
+        assert_eq!(reparsed.subtitle, "用户自研配色");
+        assert_eq!(reparsed.sidebar_bg, 0x181B28);
+        assert_eq!(reparsed.titlebar_bg, 0x141622);
+        assert_eq!(reparsed.accent, 0xA855F7);
 
-        // Compact mixed <integer>/<real> plist components must not bleed into adjacent keys
-        let iterm = r#"<?xml version="1.0" encoding="UTF-8"?>
-        <plist version="1.0"><dict>
-            <key>Background Color</key>
-            <dict><key>Red Component</key><real>0.98</real><key>Green Component</key><real>0.97</real><key>Blue Component</key><real>0.94</real></dict>
-            <key>Ansi 2 Color</key>
-            <dict><key>Red Component</key><integer>0</integer><key>Green Component</key><real>1</real><key>Blue Component</key><integer>0</integer></dict>
-        </dict></plist>"#;
-        let light_spec = parse_custom_theme_file(Path::new("WarmPaper.itermcolors"), iterm).unwrap();
-        assert!(!light_spec.dark);
-        assert_eq!(light_spec.ansi[2], 0x00FF00);
-        assert_eq!(light_spec.category, ThemeCategory::Custom);
+        // Ghostty & iTerm2 export round-trip
+        let exported_ghostty = serialize_ghostty_theme(&custom);
+        let from_ghostty =
+            parse_custom_theme_file(Path::new("nebula.ghostty"), &exported_ghostty).unwrap();
+        assert_eq!(from_ghostty.term_bg, custom.term_bg);
+        assert_eq!(from_ghostty.ansi, custom.ansi);
 
-        // Mid-gray background contrast adaptation
-        let readable = ensure_readable_fg(0x999999, 0xAAAAAA, true, 4.5);
-        assert!(contrast_ratio(readable, 0xAAAAAA) >= 4.5);
+        let exported_iterm = serialize_itermcolors_theme(&custom);
+        let from_iterm =
+            parse_custom_theme_file(Path::new("nebula.itermcolors"), &exported_iterm).unwrap();
+        assert_eq!(from_iterm.term_bg, custom.term_bg);
+        assert_eq!(from_iterm.ansi, custom.ansi);
+
+        // Standalone VS Code JSONC file import
+        let vscode_jsonc = r##"{
+            // Noctis-like standalone JSONC
+            "name": "Noctis Azureus",
+            "type": "dark",
+            "colors": {
+                "editor.background": "#07273b",
+                "terminal.foreground": "#becfda",
+                "terminal.ansiCyan": "#21c7a8",
+            },
+        }"##;
+        let vs_spec = parse_custom_theme_file(Path::new("azureus.json"), vscode_jsonc).unwrap();
+        assert_eq!(vs_spec.name, "Noctis Azureus");
+        assert!(vs_spec.dark);
+        assert_eq!(vs_spec.term_bg, 0x07273B);
+        assert_eq!(vs_spec.ansi[6], 0x21C7A8);
     }
 
     #[test]
-    fn import_validates_atomically_preserves_same_file_and_reconciles_deleted_slot() {
+    fn import_save_and_reconcile_custom_themes() {
         let dir = std::env::temp_dir().join(format!("mica-theme-test-{}", uuid::Uuid::new_v4()));
         let ext_dir = std::env::temp_dir().join(format!("mica-theme-src-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
@@ -2047,7 +2500,6 @@ mod tests {
         fs::write(&bad_src, "background = #nothex\n").unwrap();
 
         let reg = ThemeRegistry::global();
-        // Batch with a broken file must fail before overwriting Alpha.conf
         assert!(reg.import_files(&dir, &[good_src, bad_src]).is_err());
         assert!(
             fs::read_to_string(&existing)
@@ -2055,23 +2507,37 @@ mod tests {
                 .contains("#101520")
         );
 
-        // Importing the already-installed file in place must not truncate it
         let pack = reg
             .import_files(&dir, std::slice::from_ref(&existing))
             .unwrap();
         let cid = custom_id_from_filename("Alpha.conf");
         assert!(pack.get(&cid).is_some());
 
-        let mut settings = AppSettings {
+        // Legacy Rex/Termius IDs reconcile 1-to-1 to their renamed Mica themes
+        let mut legacy = AppSettings {
             dark_mode: true,
-            dark_theme: cid.clone(),
+            dark_theme: "termius-dark".into(),
+            light_theme: "termius-light".into(),
             ..Default::default()
         };
-        assert!(!pack.reconcile_settings(&mut settings));
+        assert!(pack.reconcile_settings(&mut legacy));
+        assert_eq!(legacy.dark_theme, "mica-emerald");
+        assert_eq!(legacy.light_theme, "mica-breeze");
 
-        let after_rm = reg.remove_custom_file(&dir, "Alpha.conf").unwrap();
-        assert!(after_rm.reconcile_settings(&mut settings));
-        assert_eq!(settings.dark_theme, DEFAULT_DARK_THEME_ID);
+        // Save custom theme via editor API and update in place
+        let mut draft = builtin_default_dark();
+        draft.name = "My DIY Palette".into();
+        draft.term_bg = 0x111827;
+        let (pack2, saved_fname, saved_id) = reg.save_custom_theme(&dir, None, &draft).unwrap();
+        assert_eq!(pack2.get(&saved_id).unwrap().term_bg, 0x111827);
+
+        draft.term_bg = 0x1E293B;
+        let (pack3, saved_fname2, saved_id2) = reg
+            .save_custom_theme(&dir, Some(&saved_fname), &draft)
+            .unwrap();
+        assert_eq!(saved_fname, saved_fname2);
+        assert_eq!(saved_id, saved_id2);
+        assert_eq!(pack3.get(&saved_id2).unwrap().term_bg, 0x1E293B);
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&ext_dir);

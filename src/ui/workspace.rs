@@ -75,7 +75,10 @@ use crate::ui::sftp_panel::{SftpBindingKey, SftpPanelEvent, SftpPanelView, SftpT
 use crate::ui::sidebar::{LeftSidebar, SidebarSection};
 use crate::ui::terminal_view::{PanePreferences, TerminalPaneEvent, TerminalPaneView};
 use crate::ui::theme::{apply_workspace_theme, terminal_tab_chrome};
-use crate::ui::theme_catalog::ThemeRegistry;
+use crate::ui::theme_catalog::{
+    ThemeRegistry, ThemeSpec, serialize_theme_for_path, suggested_export_filename,
+};
+use crate::ui::vscode_theme::{FetchedVsCodeExtension, fetch_vscode_themes};
 use crate::ui::vault_view::{HostVaultLayout, SnippetTargetScope, VaultSection, VaultView};
 
 pub const MAX_PANES_PER_TAB: usize = 6;
@@ -2368,12 +2371,21 @@ impl MicaWorkspace {
 
     pub fn import_custom_themes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let themes_dir = self.paths.themes_dir.clone();
+        let before_files: std::collections::HashSet<String> = ThemeRegistry::global()
+            .current()
+            .custom_entries
+            .iter()
+            .map(|e| e.file_name.clone())
+            .collect();
         let win_handle = window.window_handle();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("选择要导入的终端主题文件 (Ghostty / iTerm2 .itermcolors)".into()),
+            prompt: Some(
+                "选择要导入的主题文件 (Mica JSON / VS Code .json/.vsix / Ghostty / iTerm2 .itermcolors)"
+                    .into(),
+            ),
         });
 
         cx.spawn(async move |weak, cx| {
@@ -2400,12 +2412,22 @@ impl MicaWorkspace {
                     ws_ent.update(cx, |ws, cx| {
                         match import_res {
                             Ok(pack) => {
-                                if let Some(fname) = first_fname
-                                    && let Some(entry) =
-                                        pack.custom_entries.iter().find(|e| e.file_name == fname)
-                                    && let Some(ref tid) = entry.theme_id
-                                {
-                                    ws.select_theme(tid, window, cx);
+                                let picked_tid = first_fname
+                                    .as_deref()
+                                    .and_then(|fname| {
+                                        pack.custom_entries
+                                            .iter()
+                                            .find(|e| e.file_name == fname)
+                                            .and_then(|e| e.theme_id.clone())
+                                    })
+                                    .or_else(|| {
+                                        pack.custom_entries
+                                            .iter()
+                                            .find(|e| !before_files.contains(&e.file_name))
+                                            .and_then(|e| e.theme_id.clone())
+                                    });
+                                if let Some(tid) = picked_tid {
+                                    ws.select_theme(&tid, window, cx);
                                 } else {
                                     if pack.reconcile_settings(&mut ws.settings) {
                                         ws.persist_settings(Some(window), cx);
@@ -2417,7 +2439,7 @@ impl MicaWorkspace {
                                 let loaded = pack.loaded_custom_count();
                                 window.push_notification(
                                     Notification::success(format!(
-                                        "已导入 {selected_count} 个主题文件（当前生效自定义主题 {loaded} 个）",
+                                        "已导入 {selected_count} 个文件（当前已启用自定义主题 {loaded} 款）",
                                     )),
                                     cx,
                                 );
@@ -2433,6 +2455,124 @@ impl MicaWorkspace {
                         cx.notify();
                     });
                 }
+            });
+        })
+        .detach();
+    }
+
+    pub fn save_custom_theme_spec(
+        &mut self,
+        existing_file_name: Option<&str>,
+        spec: &ThemeSpec,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<String> {
+        let (_, saved_file, theme_id) = ThemeRegistry::global().save_custom_theme(
+            &self.paths.themes_dir,
+            existing_file_name,
+            spec,
+        )?;
+        self.select_theme(&theme_id, window, cx);
+        window.refresh();
+        cx.notify();
+        Ok(saved_file)
+    }
+
+    pub fn export_theme_spec(
+        &mut self,
+        spec: ThemeSpec,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let suggested = suggested_export_filename(&spec);
+        let rx = cx.prompt_for_new_path(&self.paths.downloads_dir, Some(&suggested));
+        let win_h = window.window_handle();
+        let theme_name = spec.name.clone();
+        cx.spawn(async move |_, cx| {
+            let Ok(Ok(Some(dest))) = rx.await else {
+                return;
+            };
+            let content = serialize_theme_for_path(&spec, &dest);
+            let res = tokio::fs::write(&dest, content.as_bytes()).await;
+            let _ = cx.update_window(win_h, |_, window, cx| match res {
+                Ok(()) => window.push_notification(
+                    Notification::success(format!(
+                        "已导出主题「{theme_name}」到 {}",
+                        dest.display()
+                    )),
+                    cx,
+                ),
+                Err(err) => window.push_notification(
+                    Notification::error(format!("导出主题失败：{err}")),
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
+    pub fn export_theme_by_id(
+        &mut self,
+        theme_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let pack = ThemeRegistry::global().current();
+        if let Some(spec) = pack.get(theme_id).cloned() {
+            self.export_theme_spec(spec, window, cx);
+        }
+    }
+
+    pub fn export_active_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let spec = ThemeRegistry::global()
+            .resolve(self.settings.active_theme_id(), self.settings.dark_mode);
+        self.export_theme_spec(spec, window, cx);
+    }
+
+    pub fn commit_vscode_themes(
+        &mut self,
+        slug_prefix: &str,
+        specs: &[ThemeSpec],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<usize> {
+        let prefer_dark = self.settings.dark_mode;
+        let (pack, saved_ids) =
+            ThemeRegistry::global().save_vscode_themes(&self.paths.themes_dir, slug_prefix, specs)?;
+        let chosen_id = saved_ids
+            .iter()
+            .find(|id| pack.get(id).is_some_and(|s| s.dark == prefer_dark))
+            .or_else(|| saved_ids.first())
+            .cloned();
+        if let Some(tid) = chosen_id {
+            self.select_theme(&tid, window, cx);
+        } else {
+            apply_workspace_theme(&self.settings, Some(window), cx);
+            self.propagate_pane_preferences(cx);
+            self.record_syncable_mutation(cx);
+        }
+        window.refresh();
+        cx.notify();
+        Ok(saved_ids.len())
+    }
+
+    pub fn fetch_vscode_extension_themes(
+        &self,
+        raw_input: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_result: impl FnOnce(anyhow::Result<FetchedVsCodeExtension>, &mut Window, &mut App) + 'static,
+    ) {
+        let rt = self.tokio_handle.clone();
+        let win_h = window.window_handle();
+        cx.spawn(async move |_, cx| {
+            let res = rt
+                .spawn(async move { fetch_vscode_themes(&raw_input).await })
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|r| r);
+            let _ = cx.update_window(win_h, |_, window, cx| {
+                on_result(res, window, cx);
             });
         })
         .detach();

@@ -11,6 +11,7 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
     checkbox::Checkbox,
+    color_picker::{ColorPickerEvent, ColorPickerState, ColorSelect},
     dialog::{Dialog, DialogContent, DialogFooter},
     h_flex,
     input::{Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState},
@@ -44,8 +45,12 @@ use crate::storage::AppPaths;
 use crate::syntax::SyntaxRegistry;
 use crate::terminal::{TerminalPalette, colors::rgb_to_hsla};
 use crate::ui::fonts::{TerminalFont, font_choices, installed_font_names};
-use crate::ui::theme::{macos_hex, macos_inset_group, macos_segmented_track};
-use crate::ui::theme_catalog::{ThemeCategory, ThemeRegistry, ThemeSpec};
+use crate::ui::theme::{hsla_to_hex, macos_hex, macos_inset_group, macos_segmented_track};
+use crate::ui::theme_catalog::{
+    ThemeCategory, ThemeRegistry, ThemeSpec, derive_chrome_surfaces, ensure_readable_fg,
+    format_hex_rgb, relative_luminance,
+};
+use crate::ui::vscode_theme::{FetchedVsCodeExtension, parse_vscode_theme_source};
 use crate::ui::workspace::{MicaWorkspace, SyncTimelineState, SyncUiStatus};
 use crate::sync::{
     engine::{self, RemoteProbeOutcome, RestoreMode},
@@ -2443,7 +2448,7 @@ pub fn open_keychain_modal(
                         KeychainKind::PasswordIdentity => v_flex()
                             .gap_3p5()
                             .child(field_block(
-                                "关联 SSH 密钥（支持 Termius 式「用户名 + 密钥 + 密码」组合复用）",
+                                "关联 SSH 密钥（支持「用户名 + 密钥 + 密码」组合复用）",
                                 Select::new(&link_select).w_full().menu_width(px(480.0)),
                                 cx,
                             ))
@@ -3675,6 +3680,912 @@ fn render_theme_preview_card(
         .into_any_element()
 }
 
+const ANSI_SLOT_LABELS: [&str; 16] = [
+    "0 黑 (Black)",
+    "1 红 (Red)",
+    "2 绿 (Green)",
+    "3 黄 (Yellow)",
+    "4 蓝 (Blue)",
+    "5 品红 (Magenta)",
+    "6 青 (Cyan)",
+    "7 白 (White)",
+    "8 亮黑 (BrBlack)",
+    "9 亮红 (BrRed)",
+    "10 亮绿 (BrGreen)",
+    "11 亮黄 (BrYellow)",
+    "12 亮蓝 (BrBlue)",
+    "13 亮品红 (BrMag)",
+    "14 亮青 (BrCyan)",
+    "15 亮白 (BrWhite)",
+];
+
+pub fn open_theme_editor_dialog(
+    workspace: Entity<MicaWorkspace>,
+    existing_file_name: Option<String>,
+    seed_spec: ThemeSpec,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let is_editing = existing_file_name.is_some();
+    let init_name = if is_editing {
+        seed_spec.name.clone()
+    } else {
+        format!("{} 自定义", seed_spec.name)
+    };
+    let init_subtitle = if is_editing {
+        seed_spec.subtitle.clone()
+    } else {
+        "自定义配色方案".to_string()
+    };
+
+    let name_in = cx.new(|cx| {
+        InputState::new(window, cx)
+            .default_value(init_name)
+            .placeholder("例如：Noctis Deep Custom")
+    });
+    let sub_in = cx.new(|cx| {
+        InputState::new(window, cx)
+            .default_value(init_subtitle)
+            .placeholder("简短说明（可选）")
+    });
+
+    let (def_side, def_title, _, def_muted) =
+        derive_chrome_surfaces(seed_spec.term_bg, seed_spec.term_fg, seed_spec.dark);
+    let has_custom_chrome = is_editing
+        && (seed_spec.sidebar_bg != def_side
+            || seed_spec.titlebar_bg != def_title
+            || seed_spec.muted_fg != def_muted);
+
+    let dark_mode_cell = Rc::new(Cell::new(seed_spec.dark));
+    let auto_chrome_cell = Rc::new(Cell::new(!has_custom_chrome));
+    let error_msg: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+
+    let make_picker = |rgb: u32, window: &mut Window, cx: &mut App| -> Entity<ColorPickerState> {
+        let st =
+            cx.new(|cx| ColorPickerState::new(window, cx).default_value(macos_hex(rgb, 1.0)));
+        window
+            .subscribe(&st, cx, |_, _: &ColorPickerEvent, window, _| {
+                window.refresh();
+            })
+            .detach();
+        st
+    };
+
+    let p_term_bg = make_picker(seed_spec.term_bg, window, cx);
+    let p_term_fg = make_picker(seed_spec.term_fg, window, cx);
+    let p_cursor = make_picker(seed_spec.cursor, window, cx);
+    let p_selection = make_picker(seed_spec.selection, window, cx);
+    let p_accent = make_picker(seed_spec.accent, window, cx);
+    let p_titlebar = make_picker(seed_spec.titlebar_bg, window, cx);
+    let p_sidebar = make_picker(seed_spec.sidebar_bg, window, cx);
+    let p_surface = make_picker(seed_spec.surface_bg, window, cx);
+    let p_muted = make_picker(seed_spec.muted_fg, window, cx);
+    let p_ansi: [Entity<ColorPickerState>; 16] =
+        std::array::from_fn(|idx| make_picker(seed_spec.ansi[idx], window, cx));
+
+    {
+        let err_clear = error_msg.clone();
+        window
+            .subscribe(&name_in, cx, move |_, ev, window, _| {
+                if matches!(ev, InputEvent::Change) && err_clear.borrow_mut().take().is_some() {
+                    window.refresh();
+                }
+            })
+            .detach();
+    }
+
+    let seed_id = seed_spec.id.clone();
+    let seed_badge = if is_editing && !seed_spec.badge.is_empty() {
+        seed_spec.badge.clone()
+    } else {
+        "Custom".to_string()
+    };
+    let seed_cursor_text = seed_spec.cursor_text;
+
+    let build_draft = {
+        let name_in = name_in.clone();
+        let sub_in = sub_in.clone();
+        let dark_cell = dark_mode_cell.clone();
+        let auto_chrome = auto_chrome_cell.clone();
+        let p_term_bg = p_term_bg.clone();
+        let p_term_fg = p_term_fg.clone();
+        let p_cursor = p_cursor.clone();
+        let p_selection = p_selection.clone();
+        let p_accent = p_accent.clone();
+        let p_titlebar = p_titlebar.clone();
+        let p_sidebar = p_sidebar.clone();
+        let p_surface = p_surface.clone();
+        let p_muted = p_muted.clone();
+        let p_ansi = p_ansi.clone();
+
+        Rc::new(move |use_preview: bool, cx: &App| -> ThemeSpec {
+            let pick_hex = |st: &Entity<ColorPickerState>, fallback: u32| -> u32 {
+                let s = st.read(cx);
+                let col = if use_preview {
+                    s.displayed_color().or_else(|| s.value())
+                } else {
+                    s.value().or_else(|| s.displayed_color())
+                };
+                col.map_or(fallback, hsla_to_hex)
+            };
+
+            let dark = dark_cell.get();
+            let term_bg = pick_hex(&p_term_bg, seed_spec.term_bg);
+            let term_fg = pick_hex(&p_term_fg, seed_spec.term_fg);
+            let cursor = pick_hex(&p_cursor, seed_spec.cursor);
+            let selection = pick_hex(&p_selection, seed_spec.selection);
+            let raw_accent = pick_hex(&p_accent, seed_spec.accent);
+            let accent = ensure_readable_fg(raw_accent, term_bg, dark, if dark { 3.0 } else { 2.8 });
+
+            let (sidebar_bg, titlebar_bg, surface_bg, muted_fg) = if auto_chrome.get() {
+                derive_chrome_surfaces(term_bg, term_fg, dark)
+            } else {
+                (
+                    pick_hex(&p_sidebar, seed_spec.sidebar_bg),
+                    pick_hex(&p_titlebar, seed_spec.titlebar_bg),
+                    pick_hex(&p_surface, seed_spec.surface_bg),
+                    pick_hex(&p_muted, seed_spec.muted_fg),
+                )
+            };
+
+            let ansi = std::array::from_fn(|i| pick_hex(&p_ansi[i], seed_spec.ansi[i]));
+            let raw_name = name_in.read(cx).value().trim().to_string();
+            let raw_sub = sub_in.read(cx).value().trim().to_string();
+
+            ThemeSpec {
+                id: seed_id.clone(),
+                name: raw_name,
+                subtitle: if raw_sub.is_empty() {
+                    "自定义配色方案".to_string()
+                } else {
+                    raw_sub
+                },
+                badge: seed_badge.clone(),
+                category: ThemeCategory::Custom,
+                dark,
+                term_bg,
+                term_fg,
+                ui_bg: term_bg,
+                sidebar_bg,
+                titlebar_bg,
+                surface_bg,
+                muted_fg,
+                accent,
+                cursor,
+                cursor_text: seed_cursor_text,
+                selection,
+                ansi,
+            }
+        })
+    };
+
+    let [export_bounds, cancel_bounds, save_bounds] = dialog_button_slots(
+        [
+            "theme-editor-export".into(),
+            "theme-editor-cancel".into(),
+            "theme-editor-save".into(),
+        ],
+        window,
+        cx,
+    );
+
+    let dialog_title = if is_editing {
+        "编辑自定义主题配色"
+    } else {
+        "新建自定义主题配色"
+    };
+
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let view = window.viewport_size();
+        let preview = build_draft(true, cx);
+        let dark = dark_mode_cell.get();
+        let auto_chrome = auto_chrome_cell.get();
+
+        let dark_btn_cell = dark_mode_cell.clone();
+        let light_btn_cell = dark_mode_cell.clone();
+        let auto_detect_cell = dark_mode_cell.clone();
+        let auto_detect_bg = preview.term_bg;
+        let auto_sw_cell = auto_chrome_cell.clone();
+
+        let save_ws = workspace.clone();
+        let save_build = build_draft.clone();
+        let save_existing = existing_file_name.clone();
+        let save_err = error_msg.clone();
+
+        let exp_ws = workspace.clone();
+        let exp_build = build_draft.clone();
+
+        let color_cell = |label: &'static str, picker: &Entity<ColorPickerState>, cx: &App| {
+            v_flex()
+                .min_w(px(140.0))
+                .flex_1()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(label),
+                )
+                .child(ColorSelect::new(picker).small())
+        };
+
+        let mono = cx.theme().mono_font_family.clone();
+
+        modal_shell(dialog, cx)
+            .on_ok(|_, _, _| false)
+            .title(dialog_title)
+            .w((view.width * 0.86).clamp(px(640.0), px(780.0)))
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .max_h((view.height * 0.68).clamp(px(300.0), px(510.0)))
+                    .overflow_y_scrollbar()
+                    .id("theme-editor-scroll")
+                    .pr_2()
+                    .gap_3p5()
+                    .children(
+                        error_msg
+                            .borrow()
+                            .as_ref()
+                            .map(|msg| error_banner_el(msg.clone(), cx)),
+                    )
+                    // Live mini workspace + terminal preview
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .overflow_hidden()
+                            .child(
+                                h_flex()
+                                    .h(px(26.0))
+                                    .px_3()
+                                    .items_center()
+                                    .gap_2()
+                                    .bg(macos_hex(preview.titlebar_bg, 1.0))
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .size(px(8.0))
+                                                    .rounded_full()
+                                                    .bg(macos_hex(0xFF5F57, 1.0)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .size(px(8.0))
+                                                    .rounded_full()
+                                                    .bg(macos_hex(0xFEBC2E, 1.0)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .size(px(8.0))
+                                                    .rounded_full()
+                                                    .bg(macos_hex(0x28C840, 1.0)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded(px(5.0))
+                                            .bg(macos_hex(preview.term_bg, 1.0))
+                                            .text_xs()
+                                            .text_color(macos_hex(preview.term_fg, 1.0))
+                                            .child(if preview.name.is_empty() {
+                                                "预览终端".to_string()
+                                            } else {
+                                                preview.name.clone()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(macos_hex(preview.muted_fg, 1.0))
+                                            .child("ssh prod-node-01"),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .h(px(82.0))
+                                    .child(
+                                        v_flex()
+                                            .w(px(124.0))
+                                            .h_full()
+                                            .p_2()
+                                            .gap_1()
+                                            .bg(macos_hex(preview.sidebar_bg, 1.0))
+                                            .child(
+                                                div()
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .rounded(px(4.0))
+                                                    .bg(macos_hex(preview.accent, 0.22))
+                                                    .text_xs()
+                                                    .text_color(macos_hex(preview.term_fg, 1.0))
+                                                    .child("prod-cluster"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px_2()
+                                                    .text_xs()
+                                                    .text_color(macos_hex(preview.muted_fg, 1.0))
+                                                    .child("staging-db"),
+                                            ),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .h_full()
+                                            .px_3()
+                                            .py_2()
+                                            .justify_between()
+                                            .bg(macos_hex(preview.term_bg, 1.0))
+                                            .font_family(mono)
+                                            .text_xs()
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .text_color(macos_hex(
+                                                                preview.ansi[2],
+                                                                1.0,
+                                                            ))
+                                                            .child("mica@prod"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px_1()
+                                                            .rounded(px(3.0))
+                                                            .bg(macos_hex(preview.selection, 0.32))
+                                                            .text_color(macos_hex(
+                                                                preview.term_fg,
+                                                                1.0,
+                                                            ))
+                                                            .child("~/workspace"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_color(macos_hex(
+                                                                preview.ansi[4],
+                                                                1.0,
+                                                            ))
+                                                            .child("$ cargo test --release"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(px(7.0))
+                                                            .h(px(14.0))
+                                                            .bg(macos_hex(preview.cursor, 1.0)),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        div()
+                                                            .text_color(macos_hex(
+                                                                preview.ansi[1],
+                                                                1.0,
+                                                            ))
+                                                            .child("ERR"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_color(macos_hex(
+                                                                preview.ansi[2],
+                                                                1.0,
+                                                            ))
+                                                            .child("PASS"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_color(macos_hex(
+                                                                preview.ansi[3],
+                                                                1.0,
+                                                            ))
+                                                            .child("WARN"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_color(macos_hex(
+                                                                preview.ansi[4],
+                                                                1.0,
+                                                            ))
+                                                            .child("INFO"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_color(macos_hex(
+                                                                preview.ansi[5],
+                                                                1.0,
+                                                            ))
+                                                            .child("KEYWORD"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_color(macos_hex(
+                                                                preview.ansi[6],
+                                                                1.0,
+                                                            ))
+                                                            .child("https://mica.term"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_color(macos_hex(
+                                                                preview.ansi[8],
+                                                                1.0,
+                                                            ))
+                                                            .child("# comment"),
+                                                    ),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    // Metadata + Dark/Light polarity
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .items_end()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(field_block("主题名称", Input::new(&name_in), cx)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(field_block("副标题说明", Input::new(&sub_in), cx)),
+                            )
+                            .child(
+                                v_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("深浅极性"),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .gap_1()
+                                            .child(
+                                                choice_button("te-mode-dark", dark, cx)
+                                                    .icon(LucideIcon::Moon)
+                                                    .label("深色")
+                                                    .on_click(move |_, window, _| {
+                                                        dark_btn_cell.set(true);
+                                                        window.refresh();
+                                                    }),
+                                            )
+                                            .child(
+                                                choice_button("te-mode-light", !dark, cx)
+                                                    .icon(LucideIcon::Sun)
+                                                    .label("浅色")
+                                                    .on_click(move |_, window, _| {
+                                                        light_btn_cell.set(false);
+                                                        window.refresh();
+                                                    }),
+                                            )
+                                            .child(
+                                                small_button("te-mode-auto")
+                                                    .ghost()
+                                                    .tooltip("根据当前终端背景亮度自动判断深浅色")
+                                                    .icon(LucideIcon::Sparkles)
+                                                    .on_click(move |_, window, _| {
+                                                        auto_detect_cell.set(
+                                                            relative_luminance(auto_detect_bg)
+                                                                < 0.42,
+                                                        );
+                                                        window.refresh();
+                                                    }),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    // Core terminal & accent colors
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(settings_heading("核心画布与交互高亮"))
+                            .child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(color_cell("终端背景", &p_term_bg, cx))
+                                    .child(color_cell("终端前景", &p_term_fg, cx))
+                                    .child(color_cell("光标颜色", &p_cursor, cx))
+                                    .child(color_cell("选区高亮", &p_selection, cx))
+                                    .child(color_cell("主题强调色", &p_accent, cx)),
+                            ),
+                    )
+                    // Window chrome derivation / manual override
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(settings_heading("窗口外壳配色（顶栏 / 侧栏 / 次要文字）"))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child("自动从终端背景推导"),
+                                            )
+                                            .child(
+                                                Switch::new("te-auto-chrome")
+                                                    .checked(auto_chrome)
+                                                    .on_change(move |val, window, _| {
+                                                        auto_sw_cell.set(*val);
+                                                        window.refresh();
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                            .children((!auto_chrome).then(|| {
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(color_cell("顶栏背景", &p_titlebar, cx))
+                                    .child(color_cell("侧边栏背景", &p_sidebar, cx))
+                                    .child(color_cell("弹出层表面", &p_surface, cx))
+                                    .child(color_cell("次要文字", &p_muted, cx))
+                            })),
+                    )
+                    // ANSI 16-color palette
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .child(settings_heading("终端 ANSI 16 色板（标准 0-7 / 明亮 8-15）"))
+                            .children((0..4).map(|row_idx| {
+                                let base = row_idx * 4;
+                                h_flex().gap_2().children((0..4).map(|col_idx| {
+                                    let idx = base + col_idx;
+                                    color_cell(ANSI_SLOT_LABELS[idx], &p_ansi[idx], cx)
+                                }))
+                            })),
+                    ),
+            )
+            .footer(
+                modal_footer(cx)
+                    .child(bounds_frame(&export_bounds).child(
+                        footer_button("theme-editor-export")
+                            .secondary()
+                            .icon(LucideIcon::Download)
+                            .label("导出为文件…")
+                            .on_click(move |_, window, cx| {
+                                let mut spec = exp_build(false, cx);
+                                if spec.name.trim().is_empty() {
+                                    spec.name = "自定义主题".to_string();
+                                }
+                                exp_ws.update(cx, |ws, cx| {
+                                    ws.export_theme_spec(spec, window, cx);
+                                });
+                            }),
+                    ))
+                    .child(div().flex_1())
+                    .child(bounds_frame(&cancel_bounds).child(
+                        footer_button("theme-editor-cancel")
+                            .label("取消")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ))
+                    .child(bounds_frame(&save_bounds).child(
+                        footer_button("theme-editor-save")
+                            .primary()
+                            .label("保存并应用")
+                            .on_click(move |_, window, cx| {
+                                let spec = save_build(false, cx);
+                                if spec.name.trim().is_empty() {
+                                    *save_err.borrow_mut() =
+                                        Some("请填写自定义主题名称".to_string());
+                                    window.refresh();
+                                    return;
+                                }
+                                let saved_name = spec.name.clone();
+                                let res = save_ws.update(cx, |ws, cx| {
+                                    ws.save_custom_theme_spec(
+                                        save_existing.as_deref(),
+                                        &spec,
+                                        window,
+                                        cx,
+                                    )
+                                });
+                                match res {
+                                    Ok(_) => {
+                                        window.close_dialog(cx);
+                                        window.push_notification(
+                                            Notification::success(format!(
+                                                "已保存并启用主题「{saved_name}」"
+                                            )),
+                                            cx,
+                                        );
+                                        window.refresh();
+                                    }
+                                    Err(err) => {
+                                        *save_err.borrow_mut() = Some(format!("{err:#}"));
+                                        window.refresh();
+                                    }
+                                }
+                            }),
+                    )),
+            )
+    });
+}
+
+pub fn open_vscode_variants_dialog(
+    workspace: Entity<MicaWorkspace>,
+    fetched: FetchedVsCodeExtension,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let total = fetched.themes.len();
+    let dark_total = fetched.themes.iter().filter(|t| t.dark).count();
+    let light_total = total.saturating_sub(dark_total);
+    let selected: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(vec![true; total]));
+    let error_msg: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+
+    let [cancel_bounds, ok_bounds] = dialog_button_slots(
+        ["vscode-variants-cancel".into(), "vscode-variants-ok".into()],
+        window,
+        cx,
+    );
+
+    window.open_dialog(cx, move |dialog, window, cx| {
+        let view = window.viewport_size();
+        let sel_snapshot = selected.borrow().clone();
+        let checked_count = sel_snapshot.iter().filter(|&&b| b).count();
+
+        let sel_all = selected.clone();
+        let sel_dark = selected.clone();
+        let sel_light = selected.clone();
+        let sel_none = selected.clone();
+        let themes_for_dark = fetched.themes.clone();
+        let themes_for_light = fetched.themes.clone();
+
+        let commit_ws = workspace.clone();
+        let commit_sel = selected.clone();
+        let commit_themes = fetched.themes.clone();
+        let commit_prefix = fetched.slug_prefix.clone();
+        let commit_label = fetched.source_label.clone();
+        let commit_err = error_msg.clone();
+
+        modal_shell(dialog, cx)
+            .on_ok(|_, _, _| false)
+            .title(format!("导入 VS Code 插件主题 — {}", fetched.source_label))
+            .w((view.width * 0.80).clamp(px(560.0), px(700.0)))
+            .child(
+                dialog_body()
+                    .children(
+                        error_msg
+                            .borrow()
+                            .as_ref()
+                            .map(|msg| error_banner_el(msg.clone(), cx)),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(format!(
+                                        "共解析出 {total} 款配色方案（深色 {dark_total} / 浅色 {light_total}），请勾选要导入的主题："
+                                    )),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(
+                                        small_button("vscode-sel-all")
+                                            .secondary()
+                                            .label("全选")
+                                            .on_click(move |_, window, _| {
+                                                sel_all.borrow_mut().fill(true);
+                                                window.refresh();
+                                            }),
+                                    )
+                                    .child(
+                                        small_button("vscode-sel-dark")
+                                            .secondary()
+                                            .label("仅深色")
+                                            .on_click(move |_, window, _| {
+                                                let mut flags = sel_dark.borrow_mut();
+                                                for (i, t) in themes_for_dark.iter().enumerate() {
+                                                    flags[i] = t.dark;
+                                                }
+                                                window.refresh();
+                                            }),
+                                    )
+                                    .child(
+                                        small_button("vscode-sel-light")
+                                            .secondary()
+                                            .label("仅浅色")
+                                            .on_click(move |_, window, _| {
+                                                let mut flags = sel_light.borrow_mut();
+                                                for (i, t) in themes_for_light.iter().enumerate() {
+                                                    flags[i] = !t.dark;
+                                                }
+                                                window.refresh();
+                                            }),
+                                    )
+                                    .child(
+                                        small_button("vscode-sel-none")
+                                            .secondary()
+                                            .label("清空")
+                                            .on_click(move |_, window, _| {
+                                                sel_none.borrow_mut().fill(false);
+                                                window.refresh();
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .max_h((view.height * 0.54).clamp(px(220.0), px(390.0)))
+                            .overflow_y_scrollbar()
+                            .id("vscode-variants-scroll")
+                            .pr_1()
+                            .gap_1p5()
+                            .children(fetched.themes.iter().enumerate().map(|(idx, spec)| {
+                                let is_checked = sel_snapshot.get(idx).copied().unwrap_or(false);
+                                let toggle_row = selected.clone();
+                                let toggle_cb = selected.clone();
+                                h_flex()
+                                    .id(("vscode-variant-row", idx))
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(cx.theme().radius)
+                                    .border_1()
+                                    .border_color(if is_checked {
+                                        cx.theme().primary
+                                    } else {
+                                        cx.theme().border
+                                    })
+                                    .bg(cx.theme().background)
+                                    .items_center()
+                                    .gap_3()
+                                    .cursor_pointer()
+                                    .on_click(move |_, window, _| {
+                                        let mut flags = toggle_row.borrow_mut();
+                                        if let Some(slot) = flags.get_mut(idx) {
+                                            *slot = !*slot;
+                                        }
+                                        window.refresh();
+                                    })
+                                    .child(
+                                        Checkbox::new(("vscode-variant-cb", idx))
+                                            .checked(is_checked)
+                                            .on_click(move |val, window, _| {
+                                                if let Some(slot) =
+                                                    toggle_cb.borrow_mut().get_mut(idx)
+                                                {
+                                                    *slot = *val;
+                                                }
+                                                window.refresh();
+                                            }),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .w(px(108.0))
+                                            .h(px(30.0))
+                                            .px_2()
+                                            .rounded(px(5.0))
+                                            .border_1()
+                                            .border_color(cx.theme().border)
+                                            .bg(macos_hex(spec.term_bg, 1.0))
+                                            .items_center()
+                                            .justify_between()
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(macos_hex(spec.term_fg, 1.0))
+                                                    .child("Aa"),
+                                            )
+                                            .child(
+                                                h_flex().gap_0p5().children(
+                                                    spec.ansi[1..7].iter().map(|&c| {
+                                                        div()
+                                                            .size(px(7.0))
+                                                            .rounded_full()
+                                                            .bg(macos_hex(c, 1.0))
+                                                    }),
+                                                ),
+                                            ),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(cx.theme().foreground)
+                                                    .child(spec.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(format!(
+                                                        "{} · 背景 {}",
+                                                        if spec.dark { "深色模式" } else { "浅色模式" },
+                                                        format_hex_rgb(spec.term_bg)
+                                                    )),
+                                            ),
+                                    )
+                            })),
+                    ),
+            )
+            .footer(
+                modal_footer(cx)
+                    .child(bounds_frame(&cancel_bounds).child(
+                        footer_button("vscode-variants-cancel")
+                            .label("取消")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ))
+                    .child(bounds_frame(&ok_bounds).child(
+                        footer_button("vscode-variants-ok")
+                            .primary()
+                            .disabled(checked_count == 0)
+                            .label(format!("导入所选 ({checked_count})"))
+                            .on_click(move |_, window, cx| {
+                                let flags = commit_sel.borrow().clone();
+                                let chosen: Vec<ThemeSpec> = commit_themes
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(i, _)| flags.get(*i).copied().unwrap_or(false))
+                                    .map(|(_, s)| s.clone())
+                                    .collect();
+                                if chosen.is_empty() {
+                                    return;
+                                }
+                                let res = commit_ws.update(cx, |ws, cx| {
+                                    ws.commit_vscode_themes(&commit_prefix, &chosen, window, cx)
+                                });
+                                match res {
+                                    Ok(count) => {
+                                        window.close_dialog(cx);
+                                        window.push_notification(
+                                            Notification::success(format!(
+                                                "已从 {commit_label} 导入 {count} 款主题并自动应用"
+                                            )),
+                                            cx,
+                                        );
+                                        window.refresh();
+                                    }
+                                    Err(err) => {
+                                        *commit_err.borrow_mut() = Some(format!("{err:#}"));
+                                        window.refresh();
+                                    }
+                                }
+                            }),
+                    )),
+            )
+    });
+}
+
 struct SavedProviderSecret {
     provider: SyncProviderKind,
     endpoint: String,
@@ -4488,7 +5399,7 @@ pub fn open_settings_modal_at(
     });
     let theme_search_in = cx.new(|cx| {
         InputState::new(window, cx)
-            .placeholder("搜索主题：Rex、Termius、Catppuccin、Tokyo Night、Dracula、Flexoki...")
+            .placeholder("搜索主题：Mica、Catppuccin、Tokyo Night、Dracula、Noctis...")
     });
     {
         let q_ref = theme_query.clone();
@@ -4498,6 +5409,102 @@ pub fn open_settings_modal_at(
                     *q_ref.borrow_mut() = state.read(cx).value().to_string();
                     window.refresh();
                 }
+            })
+            .detach();
+        });
+    }
+    let vscode_url_in = cx.new(|cx| {
+        InputState::new(window, cx).placeholder(
+            "粘贴 VS Code 插件地址或 ID，例如 https://marketplace.visualstudio.com/items?itemName=liviuschera.noctis",
+        )
+    });
+    let vscode_fetching = Rc::new(Cell::new(false));
+    let vscode_error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let trigger_vscode_import: Rc<dyn Fn(&mut Window, &mut App)> = {
+        let url_in = vscode_url_in.clone();
+        let fetching = vscode_fetching.clone();
+        let err_slot = vscode_error.clone();
+        let ws = workspace.clone();
+        Rc::new(move |window: &mut Window, cx: &mut App| {
+            if fetching.get() {
+                return;
+            }
+            let raw_input = url_in.read(cx).value().trim().to_string();
+            if let Err(err) = parse_vscode_theme_source(&raw_input) {
+                *err_slot.borrow_mut() = Some(format!("{err:#}"));
+                window.refresh();
+                return;
+            }
+            fetching.set(true);
+            *err_slot.borrow_mut() = None;
+            window.refresh();
+
+            let fetching_done = fetching.clone();
+            let err_done = err_slot.clone();
+            let url_in_done = url_in.clone();
+            let ws_done = ws.clone();
+            ws.update(cx, |ws_ref, cx| {
+                ws_ref.fetch_vscode_extension_themes(
+                    raw_input,
+                    window,
+                    cx,
+                    move |res, window, cx| {
+                        fetching_done.set(false);
+                        match res {
+                            Ok(fetched) => {
+                                url_in_done.update(cx, |st, cx| st.set_value("", window, cx));
+                                if fetched.themes.len() == 1 {
+                                    let commit_res = ws_done.update(cx, |w, cx| {
+                                        w.commit_vscode_themes(
+                                            &fetched.slug_prefix,
+                                            &fetched.themes,
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                    match commit_res {
+                                        Ok(_) => {
+                                            window.push_notification(
+                                                Notification::success(format!(
+                                                    "已从 {} 解析并导入主题「{}」",
+                                                    fetched.source_label, fetched.themes[0].name
+                                                )),
+                                                cx,
+                                            );
+                                        }
+                                        Err(e) => {
+                                            *err_done.borrow_mut() = Some(format!("{e:#}"));
+                                        }
+                                    }
+                                } else {
+                                    open_vscode_variants_dialog(
+                                        ws_done.clone(),
+                                        fetched,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                *err_done.borrow_mut() = Some(format!("{err:#}"));
+                            }
+                        }
+                        window.refresh();
+                    },
+                );
+            });
+        })
+    };
+    {
+        let submit_enter = trigger_vscode_import.clone();
+        let err_clear = vscode_error.clone();
+        workspace.update(cx, |_, cx| {
+            cx.subscribe_in(&vscode_url_in, window, move |_, _, ev, window, cx| match ev {
+                InputEvent::PressEnter { .. } => submit_enter(window, cx),
+                InputEvent::Change if err_clear.borrow_mut().take().is_some() => {
+                    window.refresh();
+                }
+                _ => {}
             })
             .detach();
         });
@@ -4902,7 +5909,107 @@ pub fn open_settings_modal_at(
                                                         window.refresh();
                                                     }),
                                             ),
-                                    ),
+                                    )
+                                    .child({
+                                        let active_spec = if cur.dark_mode {
+                                            dark_spec.clone()
+                                        } else {
+                                            light_spec.clone()
+                                        };
+                                        let active_custom_file = pack
+                                            .find_entry_by_theme_id(&active_spec.id)
+                                            .map(|e| e.file_name.clone());
+                                        let ws_new_custom = workspace.clone();
+                                        let seed_for_new = active_spec.clone();
+                                        let ws_export_cur = workspace.clone();
+
+                                        h_flex()
+                                            .py_3()
+                                            .border_t_1()
+                                            .border_color(cx.theme().border)
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                v_flex()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(cx.theme().foreground)
+                                                            .child(format!(
+                                                                "自定义配色与导出（当前：{}）",
+                                                                active_spec.name
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(
+                                                                cx.theme().muted_foreground,
+                                                            )
+                                                            .child(
+                                                                "可基于当前主题可视化调整全部画布与 ANSI 16 色，或将主题导出分享",
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .flex_shrink_0()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .children(active_custom_file.map(|fname| {
+                                                        let ws_edit = workspace.clone();
+                                                        let edit_seed = active_spec.clone();
+                                                        small_button("settings-edit-active-theme")
+                                                            .secondary()
+                                                            .icon(LucideIcon::Pencil)
+                                                            .label("编辑当前配色…")
+                                                            .on_click(move |_, window, cx| {
+                                                                open_theme_editor_dialog(
+                                                                    ws_edit.clone(),
+                                                                    Some(fname.clone()),
+                                                                    edit_seed.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            })
+                                                    }))
+                                                    .child(
+                                                        small_button("settings-new-custom-theme")
+                                                            .secondary()
+                                                            .icon(LucideIcon::Palette)
+                                                            .label("新建配色…")
+                                                            .on_click(move |_, window, cx| {
+                                                                open_theme_editor_dialog(
+                                                                    ws_new_custom.clone(),
+                                                                    None,
+                                                                    seed_for_new.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        small_button("settings-export-active-theme")
+                                                            .secondary()
+                                                            .icon(LucideIcon::Download)
+                                                            .label("导出主题…")
+                                                            .on_click(move |_, window, cx| {
+                                                                ws_export_cur.update(
+                                                                    cx,
+                                                                    |ws, cx| {
+                                                                        ws.export_active_theme(
+                                                                            window, cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            }),
+                                                    ),
+                                            )
+                                    }),
                             )
                             .child(
                                 v_flex()
@@ -4994,13 +6101,76 @@ pub fn open_settings_modal_at(
                                     .children(swatches)
                                     .into_any_element()
                             })
-                            .child(
-                                v_flex().w_full().min_w_0()
+                            .child({
+                                let is_vscode_loading = vscode_fetching.get();
+                                let trigger_vs_btn = trigger_vscode_import.clone();
+                                v_flex()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex_shrink_0()
                                     .py_3()
-                                    .gap_2()
+                                    .gap_3()
+                                    .child(
+                                        v_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .gap_1p5()
+                                            .child(settings_heading(
+                                                "从 VS Code 插件解析配色 (Marketplace / Open VSX)",
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(cx.theme().muted_foreground)
+                                                    .child(
+                                                        "直接粘贴 VS Code 插件市场链接（如 marketplace.visualstudio.com/items?itemName=liviuschera.noctis）或 publisher.name 自动下载解析全部配色变体",
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .child(
+                                                        div().min_w_0().flex_1().child(
+                                                            Input::new(&vscode_url_in)
+                                                                .prefix(
+                                                                    Icon::new(LucideIcon::Link)
+                                                                        .xsmall()
+                                                                        .text_color(
+                                                                            cx.theme()
+                                                                                .muted_foreground,
+                                                                        ),
+                                                                )
+                                                                .cleanable(true),
+                                                        ),
+                                                    )
+                                                    .child(
+                                                        small_button("settings-import-vscode-url")
+                                                            .primary()
+                                                            .disabled(is_vscode_loading)
+                                                            .label(if is_vscode_loading {
+                                                                "正在解析…"
+                                                            } else {
+                                                                "解析导入"
+                                                            })
+                                                            .on_click(move |_, window, cx| {
+                                                                trigger_vs_btn(window, cx);
+                                                            }),
+                                                    ),
+                                            )
+                                            .children(
+                                                vscode_error
+                                                    .borrow()
+                                                    .as_ref()
+                                                    .map(|msg| error_banner_el(msg.clone(), cx)),
+                                            ),
+                                    )
                                     .child(
                                         h_flex()
+                                            .pt_2()
+                                            .border_t_1()
+                                            .border_color(cx.theme().border)
                                             .justify_between()
                                             .items_center()
                                             .gap_2()
@@ -5009,9 +6179,9 @@ pub fn open_settings_modal_at(
                                                     .min_w_0()
                                                     .flex_1()
                                                     .gap_0p5()
-                                                    .child(
-                                                        settings_heading("导入外部配色方案 (Ghostty / iTerm2)"),
-                                                    )
+                                                    .child(settings_heading(
+                                                        "本地主题文件管理 (Mica JSON / VS Code / Ghostty / iTerm2)",
+                                                    ))
                                                     .child(
                                                         div()
                                                             .text_xs()
@@ -5019,7 +6189,7 @@ pub fn open_settings_modal_at(
                                                                 cx.theme().muted_foreground,
                                                             )
                                                             .child(format!(
-                                                                "内置 {} 款精选主题 · 已导入 {} 个自定义主题（兼容 .ghostty 与 .itermcolors）",
+                                                                "内置 {} 款精选主题 · 已加载 {} 个自定义主题（兼容 .json、.vsix、.ghostty、.itermcolors）",
                                                                 pack.builtin_count,
                                                                 pack.loaded_custom_count()
                                                             )),
@@ -5033,7 +6203,8 @@ pub fn open_settings_modal_at(
                                                     .child(
                                                         small_button("settings-import-theme")
                                                             .secondary()
-                                                            .label("导入主题…")
+                                                            .icon(LucideIcon::Upload)
+                                                            .label("导入文件…")
                                                             .on_click(move |_, window, cx| {
                                                                 ws_import_theme.update(
                                                                     cx,
@@ -5089,6 +6260,10 @@ pub fn open_settings_modal_at(
                                                 let fname = entry.file_name.clone();
                                                 let ws_rm = workspace.clone();
                                                 let has_err = entry.error.is_some();
+                                                let resolved_spec = entry
+                                                    .theme_id
+                                                    .as_deref()
+                                                    .and_then(|tid| pack.get(tid).cloned());
                                                 let subtitle = if let Some(ref err) = entry.error {
                                                     err.clone()
                                                 } else {
@@ -5115,9 +6290,7 @@ pub fn open_settings_modal_at(
                                                                 div()
                                                                     .truncate()
                                                                     .text_xs()
-                                                                    .font_weight(
-                                                                        FontWeight::MEDIUM,
-                                                                    )
+                                                                    .font_weight(FontWeight::MEDIUM)
                                                                     .text_color(
                                                                         cx.theme().foreground,
                                                                     )
@@ -5138,27 +6311,97 @@ pub fn open_settings_modal_at(
                                                             ),
                                                     )
                                                     .child(
-                                                        Button::new(SharedString::from(format!(
-                                                            "rm-theme-{}",
-                                                            entry.file_name
-                                                        )))
-                                                        .flex_shrink_0()
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .compact()
-                                                        .icon(LucideIcon::Trash)
-                                                        .tooltip("移除该主题文件")
-                                                        .on_click(move |_, window, cx| {
-                                                            ws_rm.update(cx, |ws, cx| {
-                                                                ws.remove_custom_theme(
-                                                                    &fname, window, cx,
-                                                                );
-                                                            });
-                                                        }),
+                                                        h_flex()
+                                                            .flex_shrink_0()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .children(resolved_spec.clone().map(
+                                                                |spec_edit| {
+                                                                    let ws_ed = workspace.clone();
+                                                                    let ed_fname =
+                                                                        entry.file_name.clone();
+                                                                    Button::new(SharedString::from(
+                                                                        format!(
+                                                                            "edit-theme-{}",
+                                                                            entry.file_name
+                                                                        ),
+                                                                    ))
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .compact()
+                                                                    .icon(LucideIcon::Pencil)
+                                                                    .tooltip("编辑该主题配色")
+                                                                    .on_click(
+                                                                        move |_, window, cx| {
+                                                                            open_theme_editor_dialog(
+                                                                                ws_ed.clone(),
+                                                                                Some(
+                                                                                    ed_fname
+                                                                                        .clone(),
+                                                                                ),
+                                                                                spec_edit.clone(),
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    )
+                                                                },
+                                                            ))
+                                                            .children(resolved_spec.map(
+                                                                |spec_exp| {
+                                                                    let ws_ex = workspace.clone();
+                                                                    Button::new(SharedString::from(
+                                                                        format!(
+                                                                            "export-theme-{}",
+                                                                            entry.file_name
+                                                                        ),
+                                                                    ))
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .compact()
+                                                                    .icon(LucideIcon::Download)
+                                                                    .tooltip("导出该主题文件")
+                                                                    .on_click(
+                                                                        move |_, window, cx| {
+                                                                            ws_ex.update(
+                                                                                cx,
+                                                                                |ws, cx| {
+                                                                                    ws.export_theme_spec(
+                                                                                        spec_exp
+                                                                                            .clone(),
+                                                                                        window,
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            );
+                                                                        },
+                                                                    )
+                                                                },
+                                                            ))
+                                                            .child(
+                                                                Button::new(SharedString::from(
+                                                                    format!(
+                                                                        "rm-theme-{}",
+                                                                        entry.file_name
+                                                                    ),
+                                                                ))
+                                                                .ghost()
+                                                                .xsmall()
+                                                                .compact()
+                                                                .icon(LucideIcon::Trash)
+                                                                .tooltip("移除该主题文件")
+                                                                .on_click(move |_, window, cx| {
+                                                                    ws_rm.update(cx, |ws, cx| {
+                                                                        ws.remove_custom_theme(
+                                                                            &fname, window, cx,
+                                                                        );
+                                                                    });
+                                                                }),
+                                                            ),
                                                     )
                                             }))
-                                    })),
-                            ).into_any_element(),
+                                    }))
+                            }).into_any_element(),
                 );
             }
             SettingsTab::General => {}

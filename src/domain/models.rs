@@ -14,8 +14,34 @@ use crate::domain::shortcuts::{DoubleClickAction, RightClickAction, ShortcutConf
 
 pub const BUNDLED_SARASA_FONT_FAMILY: &str = "Sarasa Term SC Nerd";
 pub const BUNDLED_MAPLE_FONT_FAMILY: &str = "JetBrains Maple Mono";
-pub const DEFAULT_DARK_THEME_ID: &str = "rex-obsidian";
-pub const DEFAULT_LIGHT_THEME_ID: &str = "rex-daylight";
+pub const DEFAULT_DARK_THEME_ID: &str = "mica-obsidian";
+pub const DEFAULT_LIGHT_THEME_ID: &str = "mica-daylight";
+pub const NEUTRAL_DARK_THEME_ID: &str = "mica-neutral-dark";
+pub const NEUTRAL_LIGHT_THEME_ID: &str = "mica-neutral-light";
+
+pub fn normalize_legacy_theme_id(id: &str, dark: bool) -> Option<&'static str> {
+    let lower = id.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "rex-obsidian" => Some(DEFAULT_DARK_THEME_ID),
+        "termius-dark" => Some("mica-emerald"),
+        "rex-carbon" => Some("mica-carbon"),
+        "termius-midnight" => Some("mica-midnight"),
+        "rex-slate" => Some("mica-slate"),
+        "termius-graphite" => Some("mica-graphite"),
+        "ghostty-dark" => Some("mica-dusk"),
+        "cupertino-dark" => Some(NEUTRAL_DARK_THEME_ID),
+        "termius-hacker" => Some("mica-matrix"),
+        "rex-daylight" => Some(DEFAULT_LIGHT_THEME_ID),
+        "termius-light" => Some("mica-breeze"),
+        "cupertino-light" => Some(NEUTRAL_LIGHT_THEME_ID),
+        other if other.starts_with("rex-") || other.starts_with("termius-") => Some(if dark {
+            DEFAULT_DARK_THEME_ID
+        } else {
+            DEFAULT_LIGHT_THEME_ID
+        }),
+        _ => None,
+    }
+}
 
 fn default_true() -> bool {
     true

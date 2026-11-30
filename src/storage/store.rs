@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::domain::{
     AppSettings, BUNDLED_SARASA_FONT_FAMILY, HostTree, KeychainEntry, SnippetItem,
-    default_terminal_font_size, is_legacy_system_default_font,
+    default_terminal_font_size, is_legacy_system_default_font, normalize_legacy_theme_id,
 };
 
 const KV_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("mica_workspace_kv");
@@ -166,6 +166,18 @@ impl WorkspaceStore {
                 settings.font_size = default_terminal_font_size();
             }
             settings.typography_v2_migrated = true;
+            migrated = true;
+        }
+        if let Some(next_dark) = normalize_legacy_theme_id(&settings.dark_theme, true)
+            && settings.dark_theme != next_dark
+        {
+            settings.dark_theme = next_dark.to_string();
+            migrated = true;
+        }
+        if let Some(next_light) = normalize_legacy_theme_id(&settings.light_theme, false)
+            && settings.light_theme != next_light
+        {
+            settings.light_theme = next_light.to_string();
             migrated = true;
         }
         if migrated {

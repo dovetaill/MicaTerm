@@ -10,6 +10,7 @@ pub mod terminal_view;
 pub mod theme;
 pub mod theme_catalog;
 pub mod vault_view;
+pub mod vscode_theme;
 pub mod workspace;
 
 pub use fonts::{BUNDLED_MAPLE_FONT_FAMILY, BUNDLED_SARASA_FONT_FAMILY, register_bundled_fonts};

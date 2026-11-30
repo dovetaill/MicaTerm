@@ -281,8 +281,10 @@ impl SyncableSettings {
 
     pub fn apply_to_local(&self, settings: &mut AppSettings) {
         settings.dark_mode = self.dark_mode;
-        settings.dark_theme.clone_from(&self.dark_theme);
-        settings.light_theme.clone_from(&self.light_theme);
+        settings.dark_theme = crate::domain::normalize_legacy_theme_id(&self.dark_theme, true)
+            .map_or_else(|| self.dark_theme.clone(), str::to_string);
+        settings.light_theme = crate::domain::normalize_legacy_theme_id(&self.light_theme, false)
+            .map_or_else(|| self.light_theme.clone(), str::to_string);
         settings.tint_ui_with_theme = self.tint_ui_with_theme;
         settings.font_family.clone_from(&self.font_family);
         settings.scrollback_lines = self.scrollback_lines;

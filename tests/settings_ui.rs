@@ -10,15 +10,21 @@ use gpui_kit::{
 };
 use mica_term_gpui::domain::{
     CredentialStore as _, DEFAULT_DARK_THEME_ID, DEFAULT_LIGHT_THEME_ID, HostNode,
-    MemoryCredentialStore, SshAuthConfig, SshHostConfig, SshProxyConfig,
+    MemoryCredentialStore, NEUTRAL_DARK_THEME_ID, NEUTRAL_LIGHT_THEME_ID, SshAuthConfig,
+    SshHostConfig, SshProxyConfig,
 };
 use mica_term_gpui::storage::{AppPaths, WorkspaceStore};
 use mica_term_gpui::ui::modals::{
-    SettingsTab, open_confirm_dialog, open_logs_modal, open_remote_editor_dialog,
-    open_settings_modal_at,
+    SettingsTab, dialog_button_bounds, open_confirm_dialog, open_logs_modal,
+    open_remote_editor_dialog, open_settings_modal_at, open_theme_editor_dialog,
+    open_vscode_variants_dialog,
 };
 use mica_term_gpui::ui::theme::{apply_theme_specs, terminal_tab_chrome};
-use mica_term_gpui::ui::theme_catalog::{builtin_themes, contrast_ratio, relative_luminance};
+use mica_term_gpui::ui::theme_catalog::{
+    ThemeRegistry, builtin_default_dark, builtin_default_light, builtin_themes, contrast_ratio,
+    relative_luminance,
+};
+use mica_term_gpui::ui::vscode_theme::FetchedVsCodeExtension;
 use mica_term_gpui::ui::workspace::{PaneLayoutNode, TabSplitAxis};
 use mica_term_gpui::ui::{MicaWorkspace, register_bundled_fonts, register_keybindings};
 
@@ -717,7 +723,10 @@ fn rex_tabs_splits_floating_and_header_invariants() {
                 header_a
             );
             assert!(!workspace.read(cx).settings.tint_ui_with_theme);
-            for (shell_id, terminal_id) in [("cupertino-dark", "rex-daylight"), ("cupertino-light", "rex-obsidian")] {
+            for (shell_id, terminal_id) in [
+                (NEUTRAL_DARK_THEME_ID, DEFAULT_LIGHT_THEME_ID),
+                (NEUTRAL_LIGHT_THEME_ID, DEFAULT_DARK_THEME_ID),
+            ] {
                 let themes = builtin_themes();
                 let chrome = themes.iter().find(|t| t.id == shell_id).unwrap();
                 let terminal = themes.iter().find(|t| t.id == terminal_id).unwrap();
@@ -2287,4 +2296,128 @@ fn sync_settings_inputs_buttons_pairing_and_modals_work_end_to_end() {
     });
     stop.send(()).unwrap();
     runtime.block_on(server).unwrap();
+}
+
+#[test]
+fn custom_theme_editor_and_vscode_variants_dialogs_save_and_apply() {
+    let path = std::env::temp_dir().join(format!("mica-diy-themes-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&path).unwrap();
+    let dir = TestDirectory(path);
+    let paths = AppPaths::from_root(&dir.0).unwrap();
+    let store = WorkspaceStore::open(&paths.db_path).unwrap();
+    let snapshot = store.load_snapshot().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+
+    gpui_kit::platform::headless()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            cx.set_reduce_motion(true);
+            register_keybindings(cx);
+            register_bundled_fonts(cx);
+
+            let bounds = Bounds::centered(None, size(px(1200.), px(780.)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..TitleBar::window_options()
+            };
+            let (handle, workspace) = gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| {
+                    MicaWorkspace::new(
+                        paths.clone(),
+                        store,
+                        snapshot,
+                        Arc::new(MemoryCredentialStore::default()),
+                        runtime.handle().clone(),
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .unwrap();
+
+            handle
+                .update(cx, |_, window, cx| {
+                    window.resize(size(px(1200.), px(780.)));
+                    window.bounds_changed(cx);
+
+                    // 1. Open Settings -> Themes, then stack Theme Editor dialog on top and save
+                    open_settings_modal_at(
+                        workspace.clone(),
+                        paths.clone(),
+                        SettingsTab::Themes,
+                        window,
+                        cx,
+                    );
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+                    assert!(window.has_active_dialog(cx));
+
+                    let mut seed = builtin_default_dark();
+                    seed.term_bg = 0x101B24;
+                    open_theme_editor_dialog(workspace.clone(), None, seed, window, cx);
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+
+                    let save_b = dialog_button_bounds("theme-editor-save", window, cx)
+                        .expect("theme editor save button");
+                    click(save_b.center(), window, cx);
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+
+                    // Editor popped, Settings dialog remains open, custom theme active!
+                    assert!(window.has_active_dialog(cx));
+                    let active_id = workspace.read(cx).settings.dark_theme.clone();
+                    assert!(
+                        active_id.starts_with("custom-file:"),
+                        "expected custom theme id, got {active_id}"
+                    );
+                    assert_eq!(
+                        ThemeRegistry::global().current().get(&active_id).unwrap().term_bg,
+                        0x101B24
+                    );
+
+                    // 2. Stack VS Code multi-variant dialog (e.g. Noctis dark + light) and import
+                    let mut noctis_dark = builtin_default_dark();
+                    noctis_dark.name = "Noctis".into();
+                    noctis_dark.term_bg = 0x1B2932;
+                    let mut noctis_lux = builtin_default_light();
+                    noctis_lux.name = "Noctis Lux".into();
+                    noctis_lux.term_bg = 0xFEF8EC;
+
+                    open_vscode_variants_dialog(
+                        workspace.clone(),
+                        FetchedVsCodeExtension {
+                            source_label: "liviuschera.noctis".into(),
+                            slug_prefix: "liviuschera-noctis".into(),
+                            themes: vec![noctis_dark, noctis_lux],
+                        },
+                        window,
+                        cx,
+                    );
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+
+                    let import_b = dialog_button_bounds("vscode-variants-ok", window, cx)
+                        .expect("vscode variants import button");
+                    click(import_b.center(), window, cx);
+                    window.refresh();
+                    window.draw(cx).clear(cx);
+
+                    let pack = ThemeRegistry::global().current();
+                    assert_eq!(pack.loaded_custom_count(), 3);
+                    let vs_active = workspace.read(cx).settings.dark_theme.clone();
+                    assert_eq!(pack.get(&vs_active).unwrap().name, "Noctis");
+                    assert_eq!(pack.get(&vs_active).unwrap().term_bg, 0x1B2932);
+
+                    window.close_dialog(cx);
+                    assert!(!window.has_active_dialog(cx));
+                })
+                .unwrap();
+
+            ThemeRegistry::global().reload_from_dir(None);
+            cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
+        });
 }

@@ -1,9 +1,8 @@
 //! Cohesive Application & Terminal Theme Engine for Mica Term.
 //!
-//! Inspired by Superlogical Rex & Termius: synchronizes window chrome (TitleBar, Sidebar,
-//! Inset Cards, Tabs, Inputs, Popovers, Semantic Badges) and Code Editor `HighlightTheme`
-//! with the active `ThemeSpec`, or falls back to neutral Cupertino chrome when `tint_ui_with_theme`
-//! is disabled.
+//! Synchronizes window chrome (TitleBar, Sidebar, Inset Cards, Tabs, Inputs, Popovers,
+//! Semantic Badges) and Code Editor `HighlightTheme` with the active `ThemeSpec`, or falls back
+//! to neutral system chrome when `tint_ui_with_theme` is disabled.
 
 use std::sync::Arc;
 
@@ -19,7 +18,7 @@ use gpui_kit::{
 };
 use serde_json::json;
 
-use crate::domain::AppSettings;
+use crate::domain::{AppSettings, NEUTRAL_DARK_THEME_ID, NEUTRAL_LIGHT_THEME_ID};
 use crate::ui::fonts::BUNDLED_MAPLE_FONT_FAMILY;
 use crate::ui::theme_catalog::{
     ThemeRegistry, ThemeSpec, contrasting_ink, ensure_readable_fg, mix_hex, relative_luminance,
@@ -41,9 +40,9 @@ pub fn apply_workspace_theme(settings: &AppSettings, window: Option<&mut Window>
         terminal_spec.clone()
     } else {
         let neutral_id = if terminal_spec.dark {
-            "cupertino-dark"
+            NEUTRAL_DARK_THEME_ID
         } else {
-            "cupertino-light"
+            NEUTRAL_LIGHT_THEME_ID
         };
         ThemeRegistry::global().resolve(neutral_id, terminal_spec.dark)
     };
@@ -345,7 +344,7 @@ fn build_editor_highlight_theme(spec: &ThemeSpec) -> Arc<HighlightTheme> {
     )
 }
 
-/// Renders a macOS System Settings / Termius style rounded squircle icon badge.
+/// Renders a rounded squircle icon badge.
 pub fn macos_squircle_badge(icon: LucideIcon, tint: Hsla, box_px: f32, radius_px: f32) -> Div {
     let icon_el = if box_px >= 34.0 {
         Icon::new(icon).text_color(tint)
@@ -453,7 +452,7 @@ pub fn macos_env_badge_colors(tag: &str, cx: &App) -> (Hsla, Hsla) {
     }
 }
 
-/// Elevated Inset Grouped container (System Settings & Rex / Termius cards) driven by active theme.
+/// Elevated Inset Grouped container driven by active theme.
 pub fn macos_inset_group(cx: &App) -> Div {
     v_flex()
         .w_full()
@@ -489,7 +488,7 @@ pub struct TerminalTabChrome {
 }
 
 #[inline]
-fn hsla_to_hex(color: Hsla) -> u32 {
+pub fn hsla_to_hex(color: Hsla) -> u32 {
     let rgb = color.to_rgb();
     let r = (rgb.r.clamp(0.0, 1.0) * 255.0).round() as u32;
     let g = (rgb.g.clamp(0.0, 1.0) * 255.0).round() as u32;
@@ -497,7 +496,7 @@ fn hsla_to_hex(color: Hsla) -> u32 {
     (r << 16) | (g << 8) | b
 }
 
-/// Computes Rex-aligned elevated active tab capsule colors, unselected separator, and terminal badge colors
+/// Computes elevated active tab capsule colors, unselected separator, and terminal badge colors
 /// without mutating `theme.tab_active` shared by segmented sidebar controls and modals.
 pub fn terminal_tab_chrome(cx: &App) -> TerminalTabChrome {
     let theme = cx.theme();
@@ -549,6 +548,20 @@ mod tests {
         let themes = builtin_themes();
         assert_eq!(themes.len(), 54);
         for spec in &themes {
+            let lower_id = spec.id.to_ascii_lowercase();
+            let lower_name = spec.name.to_ascii_lowercase();
+            let lower_sub = spec.subtitle.to_ascii_lowercase();
+            let lower_badge = spec.badge.to_ascii_lowercase();
+            for brand in ["rex", "termius", "superlogical"] {
+                assert!(
+                    !lower_id.contains(brand)
+                        && !lower_name.contains(brand)
+                        && !lower_sub.contains(brand)
+                        && !lower_badge.contains(brand),
+                    "built-in theme `{}` still contains competitor brand `{brand}`",
+                    spec.id
+                );
+            }
             let hl = build_editor_highlight_theme(spec);
             assert!(hl.style("keyword").is_some());
             assert!(hl.style("string").is_some());
