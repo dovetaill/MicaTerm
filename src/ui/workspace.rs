@@ -34,6 +34,16 @@ use gpui_kit::{
     canvas, div, prelude::FluentBuilder as _, px,
 };
 use tokio::sync::mpsc;
+use zeroize::Zeroizing;
+
+use crate::storage::store::{KEY_SYNC_CONFIG, KEY_SYNC_META};
+use crate::sync::{
+    engine::{self, RestoreMode, SnapshotListItem, SnapshotSource, SyncRound, SyncRoundOutcome},
+    http_client::SyncHttpClient,
+    local_store::{LocalSyncMeta, LocalSyncState, apply_merged_payload_to_local, extract_local_sync_state},
+    merge::merge_vault_payloads,
+    model::{SyncBackendSecret, SyncConfig, SyncError, SyncSnapshotBundle, SyncVaultPayload},
+};
 
 use crate::domain::{
     AppSettings, CredentialStore, HostNode, HostTree, KeychainEntry, KeychainKind,
@@ -58,7 +68,7 @@ use crate::ui::marquee::{MarqueeHost, MarqueeState};
 use crate::ui::modals::{
     ConnectedSessionChoice, SshHostModalInit, open_confirm_dialog, open_deploy_public_key_modal,
     open_generate_ssh_key_modal, open_keychain_modal, open_session_picker_modal,
-    open_settings_modal, open_simple_name_dialog, open_snippet_modal, open_ssh_host_modal,
+    SettingsTab, open_settings_modal_at, open_settings_modal, open_simple_name_dialog, open_snippet_modal, open_ssh_host_modal,
 };
 use crate::ui::selection::ListSelection;
 use crate::ui::sftp_panel::{SftpBindingKey, SftpPanelEvent, SftpPanelView, SftpTarget};
@@ -128,6 +138,8 @@ pub enum PaletteAction {
     ToggleSftpPanel,
     ToggleLeftSidebar,
     OpenSettings,
+    SyncNow,
+    OpenSyncSettings,
     SwitchCategory(LauncherCategory),
     LoadMoreHosts,
 }
@@ -339,6 +351,8 @@ impl LauncherSessionState {
                 "切换左侧快捷抽屉",
                 ToggleLeftSidebar,
             ),
+            (LucideIcon::RefreshCw, "立即执行数据云同步", SyncNow),
+            (LucideIcon::ShieldCheck, "打开数据云同步与历史备份设置…", OpenSyncSettings),
         ];
         let mut rows = Vec::new();
         let groups = self
@@ -1021,10 +1035,61 @@ struct WorkspaceSftpState {
     session: Option<Entity<TerminalSessionEntity>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncUiStatus {
+    Disabled,
+    Locked,
+    Idle {
+        last_sync_ms: Option<i64>,
+        revision: u64,
+    },
+    PendingPush,
+    Syncing(SharedString),
+    Error(String),
+}
+
+impl SyncUiStatus {
+    pub fn caption(&self) -> (LucideIcon, &'static str) {
+        match self {
+            Self::Disabled => (LucideIcon::Shield, "云同步"),
+            Self::Locked | Self::Error(_) => (LucideIcon::TriangleAlert, "同步待处理"),
+            Self::Syncing(_) => (LucideIcon::RefreshCw, "同步中…"),
+            Self::Idle { .. } => (LucideIcon::ShieldCheck, "已同步"),
+            Self::PendingPush => (LucideIcon::ShieldCheck, "待同步"),
+        }
+    }
+}
+
+enum SyncCompletion {
+    Round(SyncRoundOutcome),
+    Restore(engine::PreparedRestore),
+}
+
+enum SyncOperation {
+    Round,
+    Pair(SyncBackendSecret, Zeroizing<String>),
+    Restore(SnapshotSource, RestoreMode),
+    Rotate(Zeroizing<String>),
+}
+
 pub struct MicaWorkspace {
     pub paths: AppPaths,
+    pub sync_config: SyncConfig,
+    sync_meta: LocalSyncMeta,
+    pub snippets_initialized: bool,
+    local_mutation_seq: u64,
+    sync_in_flight: bool,
+    sync_queued_rerun: bool,
+    sync_queued_manual: bool,
+    sync_debounce_task: Option<Task<()>>,
+    sync_poll_task: Option<Task<()>>,
+    pub(super) sync_http: SyncHttpClient,
+    sync_window: gpui_kit::AnyWindowHandle,
+    pub sync_status: SyncUiStatus,
+    pub sync_timeline: Vec<SnapshotListItem>,
+    pub sync_timeline_loading: bool,
     store: WorkspaceStore,
-    credentials: Arc<dyn CredentialStore>,
+    pub(super) credentials: Arc<dyn CredentialStore>,
     known_hosts: KnownHostsStore,
     tokio_handle: tokio::runtime::Handle,
     focus_handle: FocusHandle,
@@ -1211,8 +1276,48 @@ impl MicaWorkspace {
         })
         .detach();
 
-        let workspace = Self {
+        let config = store.read_kv_json::<SyncConfig>(KEY_SYNC_CONFIG);
+        let meta = store.read_kv_json::<LocalSyncMeta>(KEY_SYNC_META);
+        let (sync_config, sync_meta, sync_status) = match (config, meta) {
+            (Ok(config), Ok(meta)) => {
+                let config = config.unwrap_or_default();
+                let meta = meta.unwrap_or_default();
+                let status = if config.enabled {
+                    match engine::cached_subkeys(&config, credentials.as_ref()) {
+                        Ok(_) => SyncUiStatus::Idle {
+                            last_sync_ms: None,
+                            revision: meta.last_revision,
+                        },
+                        Err(SyncError::MissingMasterKey) => SyncUiStatus::Locked,
+                        Err(err) => SyncUiStatus::Error(err.to_string()),
+                    }
+                } else {
+                    SyncUiStatus::Disabled
+                };
+                (config, meta, status)
+            }
+            (Err(err), _) | (_, Err(err)) => (
+                SyncConfig::default(),
+                LocalSyncMeta::default(),
+                SyncUiStatus::Error(format!("读取本机同步配置失败：{err:#}")),
+            ),
+        };
+        let mut workspace = Self {
             paths,
+            sync_config,
+            sync_meta,
+            sync_status,
+            snippets_initialized: snap.snippets_initialized,
+            local_mutation_seq: 0,
+            sync_in_flight: false,
+            sync_queued_rerun: false,
+            sync_queued_manual: false,
+            sync_debounce_task: None,
+            sync_poll_task: None,
+            sync_http: SyncHttpClient::default(),
+            sync_window: window.window_handle(),
+            sync_timeline: Vec::new(),
+            sync_timeline_loading: false,
             store,
             credentials,
             known_hosts,
@@ -1254,10 +1359,532 @@ impl MicaWorkspace {
             sftp_panel,
             sftp_queue_open: false,
         };
+        workspace.start_sync_poll(true, cx);
         if reconciled_theme {
             workspace.persist_settings(Some(window), cx);
         }
         workspace
+    }
+
+    pub fn open_sync_settings(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace = cx.entity();
+        let paths = self.paths.clone();
+        window.defer(cx, move |window, cx| {
+            open_settings_modal_at(workspace, paths, SettingsTab::Sync, window, cx)
+        });
+    }
+
+    fn start_sync_poll(&mut self, startup: bool, cx: &mut Context<Self>) {
+        self.sync_poll_task = None;
+        if !self.sync_config.enabled || !self.sync_config.auto_sync {
+            return;
+        }
+        let interval = Duration::from_secs(self.sync_config.poll_interval_secs.max(60));
+        self.sync_poll_task = Some(cx.spawn(async move |weak, cx| {
+            let mut delay = if startup {
+                Duration::from_millis(1500)
+            } else {
+                interval
+            };
+            loop {
+                cx.background_executor().timer(delay).await;
+                if weak
+                    .update(cx, |ws, cx| ws.trigger_sync(false, None, cx))
+                    .is_err()
+                {
+                    break;
+                }
+                delay = interval;
+            }
+        }));
+    }
+
+    fn schedule_sync(&mut self, manual: bool, cx: &mut Context<Self>) {
+        self.sync_queued_manual |= manual;
+        if !self.sync_in_flight {
+            self.sync_status = SyncUiStatus::PendingPush;
+        }
+        let handle = self.sync_window;
+        self.sync_debounce_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            let _ = cx.update_window(handle, |_, window, cx| {
+                let _ = weak.update(cx, |ws, cx| ws.trigger_sync(false, Some(window), cx));
+            });
+        }));
+    }
+
+    pub fn record_syncable_mutation(&mut self, cx: &mut Context<Self>) {
+        self.local_mutation_seq += 1;
+        if self.sync_config.enabled && self.sync_config.auto_sync {
+            self.schedule_sync(false, cx);
+        }
+        cx.notify();
+    }
+
+    fn capture_sync_state(&mut self, now: i64) -> Result<LocalSyncState, SyncError> {
+        extract_local_sync_state(
+            &self.hosts,
+            &self.keychain,
+            &self.snippets,
+            &self.settings,
+            self.snippets_initialized,
+            self.credentials.as_ref(),
+            &self.paths,
+            &mut self.sync_meta,
+            &self.sync_config.device_id,
+            now,
+        )
+        .map_err(engine::storage_error)
+    }
+
+    pub fn trigger_sync(
+        &mut self,
+        manual: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.sync_config.enabled {
+            if manual && let Some(window) = window {
+                window.push_notification(Notification::info("请先在数据云同步设置中开启同步"), cx);
+                self.open_sync_settings(window, cx);
+            }
+            return;
+        }
+        if self.sync_in_flight {
+            self.sync_queued_rerun = true;
+            self.sync_queued_manual |= manual;
+            if manual && let Some(window) = window {
+                window.push_notification(Notification::info("当前同步完成后将立即再同步一次"), cx);
+            }
+            return;
+        }
+        let manual = manual | std::mem::take(&mut self.sync_queued_manual);
+        self.run_sync_operation(
+            self.sync_config.clone(),
+            SyncOperation::Round,
+            manual,
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn pair_sync(
+        &mut self,
+        config: SyncConfig,
+        secret: SyncBackendSecret,
+        password: Zeroizing<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_sync_operation(
+            config,
+            SyncOperation::Pair(secret, password),
+            true,
+            Some(window),
+            cx,
+        );
+    }
+
+    pub(super) fn rotate_sync_password(
+        &mut self,
+        password: Zeroizing<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_sync_operation(
+            self.sync_config.clone(),
+            SyncOperation::Rotate(password),
+            true,
+            Some(window),
+            cx,
+        );
+    }
+
+    pub fn restore_snapshot(
+        &mut self,
+        source: SnapshotSource,
+        mode: RestoreMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_sync_operation(
+            self.sync_config.clone(),
+            SyncOperation::Restore(source, mode),
+            true,
+            Some(window),
+            cx,
+        );
+    }
+
+    fn report_sync_error(
+        &mut self,
+        err: SyncError,
+        manual: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if manual && let Some(window) = window {
+            window.push_notification(Notification::error(err.to_string()), cx);
+        }
+        self.sync_status = match err {
+            SyncError::MissingMasterKey | SyncError::InvalidMasterPassword => SyncUiStatus::Locked,
+            _ => SyncUiStatus::Error(err.to_string()),
+        };
+        cx.notify();
+    }
+
+    fn run_sync_operation(
+        &mut self,
+        config: SyncConfig,
+        operation: SyncOperation,
+        manual: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sync_in_flight {
+            if let Some(window) = window {
+                window.push_notification(Notification::info("正在同步，完成后即可执行此操作"), cx);
+            }
+            return;
+        }
+        let before = match self.capture_sync_state(chrono::Utc::now().timestamp_millis()) {
+            Ok(state) => Arc::new(state),
+            Err(err) => {
+                self.report_sync_error(err, manual, window, cx);
+                return;
+            }
+        };
+        let seq = self.local_mutation_seq;
+        let label = match &operation {
+            SyncOperation::Round => "云同步",
+            SyncOperation::Pair(..) => "保存并同步",
+            SyncOperation::Restore(..) => "恢复历史快照",
+            SyncOperation::Rotate(_) => "修改同步主密码",
+        };
+        let rollback = matches!(
+            operation,
+            SyncOperation::Restore(_, RestoreMode::FullRollback)
+        );
+        self.sync_in_flight = true;
+        self.sync_status = SyncUiStatus::Syncing(label.into());
+        self.sync_debounce_task = None;
+        let last_commit = self.sync_meta.last_commit_id.clone();
+        let (paths, credentials, http) = (
+            self.paths.clone(),
+            self.credentials.clone(),
+            self.sync_http.clone(),
+        );
+        let previous_scopes = self.sync_config.scopes.clone();
+        let local = before.clone();
+        let job = self.tokio_handle.spawn(async move {
+            let round = SyncRound {
+                config: &config,
+                credentials: credentials.as_ref(),
+                paths: &paths,
+                local: &local,
+                last_commit_id: last_commit.as_deref(),
+                http,
+            };
+            let result = match operation {
+                SyncOperation::Round => {
+                    SyncCompletion::Round(engine::execute_sync_round(&round).await?)
+                }
+                SyncOperation::Pair(secret, password) => {
+                    let (bound, confirmed) =
+                        engine::setup_or_pair_vault(&round, &secret, &password, &previous_scopes)
+                            .await?;
+                    return Ok((
+                        bound,
+                        SyncCompletion::Round(SyncRoundOutcome::Confirmed(confirmed)),
+                    ));
+                }
+                SyncOperation::Restore(source, mode) => {
+                    SyncCompletion::Restore(engine::prepare_restore(&round, &source, mode).await?)
+                }
+                SyncOperation::Rotate(password) => {
+                    SyncCompletion::Round(SyncRoundOutcome::Confirmed(
+                        engine::rotate_vault_master_password(&round, &password).await?,
+                    ))
+                }
+            };
+            Ok::<_, SyncError>((config, result))
+        });
+        let handle = self.sync_window;
+        cx.spawn(async move |weak, cx| {
+            let result = job.await.map_err(engine::storage_error).and_then(|r| r);
+            let _ = cx.update_window(handle, |_, window, cx| {
+                let _ = weak.update(cx, |ws, cx| {
+                    ws.sync_in_flight = false;
+                    let rerun = std::mem::take(&mut ws.sync_queued_rerun);
+                    let queued_manual = std::mem::take(&mut ws.sync_queued_manual);
+                    let edited = ws.local_mutation_seq > seq;
+                    let mut restored = false;
+                    let result = result.and_then(|(config, result)| {
+                        let changed_config = ws.sync_config != config;
+                        let warning = match result {
+                            SyncCompletion::Round(SyncRoundOutcome::UpToDate { revision }) => {
+                                ws.sync_status = SyncUiStatus::Idle {
+                                    last_sync_ms: Some(chrono::Utc::now().timestamp_millis()),
+                                    revision,
+                                };
+                                None
+                            }
+                            SyncCompletion::Round(SyncRoundOutcome::Confirmed(c)) => {
+                                ws.apply_sync_result(
+                                    &before,
+                                    edited,
+                                    &config,
+                                    &c.bundle.payload,
+                                    Some(&c.bundle),
+                                    &c.keys,
+                                    c.overwrote_unpushed_local,
+                                    false,
+                                    window,
+                                    cx,
+                                )?;
+                                c.prune_error
+                                    .map(|err| format!("同步已提交，历史清理失败：{err}"))
+                            }
+                            SyncCompletion::Restore(r) => {
+                                ws.apply_sync_result(
+                                    &before,
+                                    edited,
+                                    &config,
+                                    &r.payload,
+                                    r.head.as_ref(),
+                                    &r.keys,
+                                    r.overwrote_unpushed_local,
+                                    rollback,
+                                    window,
+                                    cx,
+                                )?;
+                                restored = true;
+                                r.cloud_error.map(|err| {
+                                    format!("历史快照已恢复到本机，等待下次同步上传：{err}")
+                                })
+                            }
+                        };
+                        ws.sync_config = config;
+                        if changed_config {
+                            ws.start_sync_poll(false, cx);
+                        }
+                        Ok(warning)
+                    });
+                    match result {
+                        Err(err) => {
+                            ws.report_sync_error(err, manual || queued_manual, Some(window), cx)
+                        }
+                        Ok(warning) => {
+                            if let Some(message) = warning {
+                                if manual || queued_manual {
+                                    window.push_notification(
+                                        Notification::error(message.clone()),
+                                        cx,
+                                    );
+                                }
+                                ws.sync_status = SyncUiStatus::Error(message);
+                            } else if manual {
+                                let message = if restored {
+                                    "历史快照已恢复到本机".into()
+                                } else {
+                                    format!("{label}完成（r{}）", ws.sync_meta.last_revision)
+                                };
+                                window.push_notification(Notification::success(message), cx);
+                            }
+                            if ws.sync_config.enabled
+                                && !(restored && matches!(ws.sync_status, SyncUiStatus::Error(_)))
+                            {
+                                if edited {
+                                    ws.schedule_sync(queued_manual || restored, cx);
+                                } else if restored || rerun {
+                                    ws.trigger_sync(restored || queued_manual, Some(window), cx);
+                                }
+                            }
+                        }
+                    }
+                    window.refresh();
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_sync_result(
+        &mut self,
+        before: &LocalSyncState,
+        edited: bool,
+        config: &SyncConfig,
+        target: &SyncVaultPayload,
+        confirmed: Option<&SyncSnapshotBundle>,
+        keys: &crate::sync::crypto::SyncSubkeys,
+        conflict: bool,
+        full_rollback: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), SyncError> {
+        let now = chrono::Utc::now().timestamp_millis();
+        let live = if edited {
+            &self.capture_sync_state(target.next_edit_time(now))?
+        } else {
+            before
+        };
+        let mut outcome = merge_vault_payloads(
+            Some(&before.payload),
+            &live.payload,
+            target,
+            &config.scopes,
+            false,
+            now,
+        );
+        outcome.overwrote_unpushed_local |= conflict;
+        let current = WorkspaceSnapshot {
+            hosts: self.hosts.clone(),
+            keychain: self.keychain.clone(),
+            snippets: self.snippets.clone(),
+            snippets_initialized: self.snippets_initialized,
+            settings: self.settings.clone(),
+            recent_host_ids: self.recent_host_ids.clone(),
+        };
+        // Explicit initialization at an empty target starts a new vault and its own base.
+        let mut new_vault_meta = (self.sync_meta.vault_id.is_some()
+            && self.sync_meta.vault_id != config.vault_id)
+            .then(LocalSyncMeta::default);
+        let meta = new_vault_meta.as_mut().unwrap_or(&mut self.sync_meta);
+        let snap = apply_merged_payload_to_local(
+            &self.store,
+            &self.paths,
+            self.credentials.as_ref(),
+            &current,
+            live,
+            &outcome,
+            config,
+            meta,
+            keys,
+            confirmed,
+            full_rollback,
+            now,
+        )
+        .map_err(engine::storage_error)?;
+        if let Some(meta) = new_vault_meta {
+            self.sync_meta = meta;
+        }
+        self.hosts = snap.hosts;
+        self.keychain = snap.keychain;
+        self.snippets = snap.snippets;
+        self.snippets_initialized = snap.snippets_initialized;
+        self.settings = snap.settings;
+        let pack = ThemeRegistry::global().reload_from_dir(Some(&self.paths.themes_dir));
+        if pack.reconcile_settings(&mut self.settings) {
+            self.persist_settings(Some(window), cx);
+        }
+        apply_workspace_theme(&self.settings, Some(window), cx);
+        self.propagate_pane_preferences(cx);
+        self.sftp_panel.update(cx, |panel, cx| {
+            panel.follow_cwd = self.settings.follow_sftp_cwd;
+            cx.notify();
+        });
+        self.refresh_launcher_hosts();
+        let ids: Vec<_> = self
+            .hosts
+            .hosts()
+            .iter()
+            .map(|host| host.id.clone())
+            .collect();
+        self.vault_host_selection.retain_existing(&ids);
+        self.sync_status = if config.enabled {
+            SyncUiStatus::Idle {
+                last_sync_ms: Some(now),
+                revision: self.sync_meta.last_revision,
+            }
+        } else {
+            SyncUiStatus::Disabled
+        };
+        cx.notify();
+        Ok(())
+    }
+
+    pub(super) fn disable_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut config = self.sync_config.clone();
+        config.enabled = false;
+        match self.store.write_kv_json(KEY_SYNC_CONFIG, &config) {
+            Ok(()) => {
+                self.sync_config = config;
+                self.sync_poll_task = None;
+                self.sync_debounce_task = None;
+                self.sync_queued_rerun = false;
+                self.sync_queued_manual = false;
+                self.sync_status = SyncUiStatus::Disabled;
+                self.sync_timeline
+                    .retain(|i| matches!(i.source, SnapshotSource::LocalBackup { .. }));
+                window.push_notification(Notification::success("已在此设备停用云同步"), cx);
+            }
+            Err(err) => self.report_sync_error(engine::storage_error(err), true, Some(window), cx),
+        }
+        window.refresh();
+        cx.notify();
+    }
+
+    pub fn refresh_sync_timeline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sync_timeline_loading {
+            return;
+        }
+        self.sync_timeline_loading = true;
+        let (config, paths, creds, http) = (
+            self.sync_config.clone(),
+            self.paths.clone(),
+            self.credentials.clone(),
+            self.sync_http.clone(),
+        );
+        let requested = config.clone();
+        let job = self.tokio_handle.spawn(async move {
+            let result =
+                engine::load_snapshot_timeline(&config, creds.as_ref(), &paths, http.clone()).await;
+            match result {
+                Err(err) if config.enabled => {
+                    let local = SyncConfig {
+                        enabled: false,
+                        ..config
+                    };
+                    Ok((
+                        engine::load_snapshot_timeline(&local, creds.as_ref(), &paths, http)
+                            .await?,
+                        Some(err),
+                    ))
+                }
+                result => result.map(|items| (items, None)),
+            }
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = job.await.map_err(engine::storage_error).and_then(|r| r);
+            let _ = weak.update_in(cx, |ws, window, cx| {
+                ws.sync_timeline_loading = false;
+                if ws.sync_config == requested {
+                    match result {
+                        Ok((items, warning)) => {
+                            ws.sync_timeline = items;
+                            if let Some(err) = warning {
+                                window.push_notification(
+                                    Notification::error(format!(
+                                        "已加载本机保护点，云端历史读取失败：{err}"
+                                    )),
+                                    cx,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            window.push_notification(Notification::error(err.to_string()), cx)
+                        }
+                    }
+                }
+                window.refresh();
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     pub fn tokio_handle(&self) -> tokio::runtime::Handle {
@@ -1460,7 +2087,7 @@ impl MicaWorkspace {
         if !window.has_active_dialog(cx) {
             self.focus_active_pane(window, cx);
         }
-        cx.notify();
+        self.record_syncable_mutation(cx);
     }
 
     pub fn select_theme(&mut self, theme_id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1481,7 +2108,7 @@ impl MicaWorkspace {
         if !window.has_active_dialog(cx) {
             self.focus_active_pane(window, cx);
         }
-        cx.notify();
+        self.record_syncable_mutation(cx);
     }
 
     pub fn set_tint_ui_with_theme(
@@ -1493,7 +2120,7 @@ impl MicaWorkspace {
         self.settings.tint_ui_with_theme = enabled;
         self.persist_settings(Some(window), cx);
         apply_workspace_theme(&self.settings, Some(window), cx);
-        cx.notify();
+        self.record_syncable_mutation(cx);
     }
 
     pub fn reload_custom_themes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1564,6 +2191,7 @@ impl MicaWorkspace {
                                     }
                                     apply_workspace_theme(&ws.settings, Some(window), cx);
                                     ws.propagate_pane_preferences(cx);
+                                    ws.record_syncable_mutation(cx);
                                 }
                                 let loaded = pack.loaded_custom_count();
                                 window.push_notification(
@@ -1603,7 +2231,7 @@ impl MicaWorkspace {
                 apply_workspace_theme(&self.settings, Some(window), cx);
                 self.propagate_pane_preferences(cx);
                 window.refresh();
-                cx.notify();
+                self.record_syncable_mutation(cx);
             }
             Err(err) => {
                 window.push_notification(
@@ -1638,7 +2266,7 @@ impl MicaWorkspace {
             self.settings.font_family = normalized;
             self.persist_settings(None, cx);
             self.propagate_pane_preferences(cx);
-            cx.notify();
+            self.record_syncable_mutation(cx);
         }
     }
 
@@ -1646,7 +2274,7 @@ impl MicaWorkspace {
         self.settings.scrollback_lines = lines;
         self.persist_settings(None, cx);
         self.propagate_pane_preferences(cx);
-        cx.notify();
+        self.record_syncable_mutation(cx);
     }
 
     pub fn set_debug_logging(
@@ -1668,21 +2296,21 @@ impl MicaWorkspace {
         self.settings.command_blocks = enabled;
         self.persist_settings(None, cx);
         self.propagate_pane_preferences(cx);
-        cx.notify();
+        self.record_syncable_mutation(cx);
     }
 
     pub fn set_semantic_highlighting(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.settings.semantic_highlighting = enabled;
         self.persist_settings(None, cx);
         self.propagate_pane_preferences(cx);
-        cx.notify();
+        self.record_syncable_mutation(cx);
     }
 
     pub fn set_code_highlighting(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.settings.code_highlighting = enabled;
         self.persist_settings(None, cx);
         self.propagate_pane_preferences(cx);
-        cx.notify();
+        self.record_syncable_mutation(cx);
     }
 
     pub fn reload_syntax_extensions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1782,7 +2410,7 @@ impl MicaWorkspace {
         self.settings.overview_markers = enabled;
         self.persist_settings(None, cx);
         self.propagate_pane_preferences(cx);
-        cx.notify();
+        self.record_syncable_mutation(cx);
     }
 
     pub fn set_follow_sftp_cwd(
@@ -1805,21 +2433,21 @@ impl MicaWorkspace {
             });
         }
         self.sync_sftp_state(window, cx);
-        cx.notify();
+        self.record_syncable_mutation(cx);
     }
 
     pub fn set_right_click_action(&mut self, action: RightClickAction, cx: &mut Context<Self>) {
         self.settings.right_click_action = action;
         self.persist_settings(None, cx);
         self.propagate_pane_preferences(cx);
-        cx.notify();
+        self.record_syncable_mutation(cx);
     }
 
     pub fn set_copy_on_select(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.settings.copy_on_select = enabled;
         self.persist_settings(None, cx);
         self.propagate_pane_preferences(cx);
-        cx.notify();
+        self.record_syncable_mutation(cx);
     }
 
     pub fn set_shortcut(
@@ -1831,7 +2459,7 @@ impl MicaWorkspace {
         let displaced = self.settings.shortcuts.set(action, chord);
         self.persist_settings(None, cx);
         self.propagate_pane_preferences(cx);
-        cx.notify();
+        self.record_syncable_mutation(cx);
         displaced
     }
 
@@ -1839,14 +2467,14 @@ impl MicaWorkspace {
         self.settings.shortcuts.reset_one(action);
         self.persist_settings(None, cx);
         self.propagate_pane_preferences(cx);
-        cx.notify();
+        self.record_syncable_mutation(cx);
     }
 
     pub fn reset_all_shortcuts(&mut self, cx: &mut Context<Self>) {
         self.settings.shortcuts.reset_all();
         self.persist_settings(None, cx);
         self.propagate_pane_preferences(cx);
-        cx.notify();
+        self.record_syncable_mutation(cx);
     }
 
     fn propagate_pane_preferences(&mut self, cx: &mut Context<Self>) {
@@ -1899,6 +2527,31 @@ impl MicaWorkspace {
         let prefs = self.current_pane_preferences();
         let pane = cx.new(|cx| TerminalPaneView::new(session, prefs, window, cx));
         cx.subscribe_in(&pane, window, |this, pane, event, window, cx| match event {
+            TerminalPaneEvent::ReconnectRequested => {
+                let session = pane.read(cx).session.clone();
+                session.update(cx, |s, cx| {
+                    if let Some(id) = s.ssh_host_id()
+                        && this.hosts.get(id).is_some()
+                    {
+                        match ResolvedSshConfig::resolve_from_tree(
+                            id,
+                            &this.hosts,
+                            &this.keychain,
+                            this.credentials.as_ref(),
+                        ) {
+                            Ok(config) => s.replace_ssh_config(config),
+                            Err(err) => {
+                                window.push_notification(
+                                    Notification::error(format!("读取重连凭据失败：{err:#}")),
+                                    cx,
+                                );
+                                return;
+                            }
+                        }
+                    }
+                    s.reconnect(this.settings.scrollback_lines, cx);
+                });
+            }
             TerminalPaneEvent::Activate => this.activate_pane(pane, Some(window), cx),
             TerminalPaneEvent::SplitRequested(axis) => this.split_pane(pane, *axis, window, cx),
             TerminalPaneEvent::ToggleFloatRequested => this.toggle_float_pane(pane, window, cx),
@@ -3017,7 +3670,7 @@ impl MicaWorkspace {
                         .upsert(HostNode::new_folder(name, parent_id.clone()));
                     this.refresh_launcher_hosts();
                     let _ = this.store.save_hosts(&this.hosts);
-                    cx.notify();
+                    this.record_syncable_mutation(cx);
                 });
             },
         );
@@ -3046,7 +3699,7 @@ impl MicaWorkspace {
                     if this.hosts.rename_node(&fid, new_name) {
                         this.refresh_launcher_hosts();
                         let _ = this.store.save_hosts(&this.hosts);
-                        cx.notify();
+                        this.record_syncable_mutation(cx);
                     }
                 });
             },
@@ -3123,7 +3776,7 @@ impl MicaWorkspace {
         self.hosts.upsert(node);
         self.refresh_launcher_hosts();
         let _ = self.store.save_hosts(&self.hosts);
-        cx.notify();
+        self.record_syncable_mutation(cx);
         true
     }
 
@@ -3147,7 +3800,7 @@ impl MicaWorkspace {
         self.hosts.upsert(copy_node);
         self.refresh_launcher_hosts();
         let _ = self.store.save_hosts(&self.hosts);
-        cx.notify();
+        self.record_syncable_mutation(cx);
     }
 
     pub fn confirm_delete_host_node(
@@ -3215,7 +3868,7 @@ impl MicaWorkspace {
                     this.refresh_launcher_hosts();
                     let _ = this.store.save_hosts(&this.hosts);
                     let _ = this.store.save_recent_hosts(&this.recent_host_ids);
-                    cx.notify();
+                    this.record_syncable_mutation(cx);
                 });
             },
         );
@@ -3232,7 +3885,7 @@ impl MicaWorkspace {
         self.refresh_launcher_hosts();
         let _ = self.store.save_hosts(&self.hosts);
         let _ = self.store.save_recent_hosts(&self.recent_host_ids);
-        cx.notify();
+        self.record_syncable_mutation(cx);
     }
 
     pub fn open_keychain_dialog(
@@ -3333,7 +3986,7 @@ impl MicaWorkspace {
         }
         self.refresh_launcher_hosts();
         let _ = self.store.save_keychain(&self.keychain);
-        cx.notify();
+        self.record_syncable_mutation(cx);
         true
     }
 
@@ -3392,7 +4045,7 @@ impl MicaWorkspace {
         let _ = self.credentials.delete(&keychain_secret_key(keychain_id));
         self.refresh_launcher_hosts();
         let _ = self.store.save_keychain(&self.keychain);
-        cx.notify();
+        self.record_syncable_mutation(cx);
     }
 
     pub fn export_keychain_public_key(
@@ -3615,6 +4268,7 @@ impl MicaWorkspace {
             let _ = cx.update_window(win_h, |_, window, cx| {
                 let _ = weak.update(cx, |ws, cx| {
                     if switch_host_auth && !succeeded_host_ids.is_empty() {
+                        let mut changed = false;
                         for hid in &succeeded_host_ids {
                             if let Some(node) = ws.hosts.get(hid).cloned()
                                 && let Some(mut hcfg) = node.as_host().cloned()
@@ -3628,14 +4282,20 @@ impl MicaWorkspace {
                                 hcfg.auth = SshAuthConfig::Keychain {
                                     keychain_id: keychain_id.clone(),
                                 };
+                                if node.as_host() == Some(&hcfg) { continue; }
+                                changed = true;
                                 ws.hosts.upsert(HostNode {
                                     kind: crate::domain::HostNodeKind::Host(Box::new(hcfg)),
                                     ..node
                                 });
                             }
                         }
-                        let _ = ws.store.save_hosts(&ws.hosts);
-                        cx.notify();
+                        if changed {
+                            let _ = ws.store.save_hosts(&ws.hosts);
+                            ws.refresh_launcher_hosts();
+                            ws.record_syncable_mutation(cx);
+                            cx.notify();
+                        }
                     }
 
                     if errors.is_empty() {
@@ -3681,7 +4341,8 @@ impl MicaWorkspace {
             self.snippets.push(item);
         }
         let _ = self.store.save_snippets(&self.snippets);
-        cx.notify();
+        self.snippets_initialized = true;
+        self.record_syncable_mutation(cx);
     }
 
     pub fn confirm_delete_snippet(
@@ -3704,7 +4365,8 @@ impl MicaWorkspace {
     pub fn delete_snippet(&mut self, snippet_id: &str, cx: &mut Context<Self>) {
         self.snippets.retain(|s| s.id != snippet_id);
         let _ = self.store.save_snippets(&self.snippets);
-        cx.notify();
+        self.snippets_initialized = true;
+        self.record_syncable_mutation(cx);
     }
 
     fn connected_ssh_sessions_in_tab(
@@ -4067,6 +4729,8 @@ impl MicaWorkspace {
             }
             PaletteAction::ToggleSftpPanel => self.toggle_sftp_panel(window, cx),
             PaletteAction::ToggleLeftSidebar => self.toggle_left_sidebar(window, cx),
+            PaletteAction::SyncNow => self.trigger_sync(true, Some(window), cx),
+            PaletteAction::OpenSyncSettings => self.open_sync_settings(window, cx),
             PaletteAction::OpenSettings => {
                 let ws = cx.entity();
                 let paths = self.paths.clone();
@@ -5277,6 +5941,12 @@ impl MicaWorkspace {
                                         ))
                                     })
                                     .separator()
+                                    .when(ws.sync_config.enabled, |menu| menu.item(
+                                        PopupMenuItem::new("立即云同步").icon(LucideIcon::RefreshCw)
+                                            .on_click(window.listener_for(&ws_ent, |ws, _, window, cx| ws.trigger_sync(true, Some(window), cx))),
+                                    ))
+                                    .item(PopupMenuItem::new("数据云同步…").icon(LucideIcon::ShieldCheck)
+                                        .on_click(window.listener_for(&ws_ent, |ws, _, window, cx| ws.open_sync_settings(window, cx))))
                                     .item(
                                         PopupMenuItem::new(label(
                                             "偏好设置…",
@@ -5706,6 +6376,196 @@ impl Render for MicaWorkspace {
 mod tests {
     use super::*;
     use crate::domain::SshHostConfig;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn single_flight_reconciles_edits_and_publishes_one_debounced_followup() {
+        use crate::domain::{MemoryCredentialStore, sync_backend_secret_key, sync_vault_key_id};
+        use crate::sync::{
+            backend::{build_sync_client, fetch_remote_head, publish_merged_snapshot},
+            crypto::{MasterSyncKey, SyncSubkeys, fast_for_tests},
+            http_client::test_http::Server,
+            model::SyncedRecord,
+            webdav::tests::{Dav, config, password},
+        };
+
+        let root = std::env::temp_dir().join(format!("mica-flight-{}", uuid::Uuid::new_v4()));
+        let paths = AppPaths::from_root(&root).unwrap();
+        let store = WorkspaceStore::open(&paths.db_path).unwrap();
+        let snapshot = store.load_snapshot().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let dav = Arc::new(std::sync::Mutex::new(Dav::default()));
+        let wire = dav.clone();
+        let delayed_get = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let gate = delayed_get.clone();
+        let signal = release.clone();
+        let server = runtime.block_on(Server::start(false, move |req| {
+            let delay = req.method() == http::Method::GET
+                && gate.swap(false, std::sync::atomic::Ordering::SeqCst);
+            let reply = wire.lock().unwrap().respond(req);
+            let signal = signal.clone();
+            async move {
+                if delay {
+                    signal.notified().await;
+                }
+                reply
+            }
+        }));
+        let id = "workspace-flight-vault";
+        let cfg = SyncConfig {
+            enabled: true,
+            vault_id: Some(id.into()),
+            ..config(&server.endpoint)
+        };
+        store.write_kv_json(KEY_SYNC_CONFIG, &cfg).unwrap();
+        let credentials = Arc::new(MemoryCredentialStore::default());
+        let master = MasterSyncKey::from_hex(&"ab".repeat(32)).unwrap();
+        credentials
+            .put_raw(&sync_vault_key_id(id), &master.to_hex())
+            .unwrap();
+        credentials
+            .put_raw(sync_backend_secret_key(), &serde_json::to_string(&password()).unwrap())
+            .unwrap();
+        let keys = SyncSubkeys::derive(&master, id);
+        let client = build_sync_client(&cfg, &password(), server.http.clone()).unwrap();
+        let snippet = |id: &str, command: &str| SnippetItem {
+            id: id.into(),
+            title: id.into(),
+            group: String::new(),
+            command: command.into(),
+            auto_enter: false,
+        };
+        let mut remote = SyncVaultPayload::default();
+        for name in ["same-id", "only-in-cloud"] {
+            remote.snippets.insert(
+                name.into(),
+                SyncedRecord {
+                    id: name.into(),
+                    updated_by: "fast-clock".into(),
+                    updated_at_ms: chrono::Utc::now().timestamp_millis() + 600_000,
+                    value: snippet(name, "old"),
+                },
+            );
+        }
+        runtime
+            .block_on(publish_merged_snapshot(
+                &client,
+                &keys,
+                &cfg,
+                id,
+                &fast_for_tests(),
+                None,
+                remote,
+            ))
+            .unwrap();
+        dav.lock().unwrap().requests.clear();
+        delayed_get.store(true, std::sync::atomic::Ordering::SeqCst);
+        gpui_kit::platform::headless()
+            .with_assets(gpui_kit::assets::AllAssets)
+            .run(move |cx| {
+                gpui_kit::init(cx);
+                let (handle, ws) = gpui_kit::open_window(Default::default(), cx, |window, cx| {
+                    cx.new(|cx| {
+                        let mut ws = MicaWorkspace::new(
+                            paths,
+                            store,
+                            snapshot,
+                            credentials,
+                            runtime.handle().clone(),
+                            window,
+                            cx,
+                        );
+                        ws.sync_http = server.http.clone();
+                        ws
+                    })
+                })
+                .unwrap();
+                cx.spawn(async move |cx| {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+                    while delayed_get.load(std::sync::atomic::Ordering::SeqCst) {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(20))
+                            .await;
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "automatic startup pull did not run"
+                        );
+                    }
+                    handle
+                        .update(cx, |_, window, cx| {
+                            ws.update(cx, |ws, cx| {
+                                assert!(ws.sync_in_flight);
+                                ws.save_snippet(snippet("same-id", "edited during GET"), cx);
+                                ws.trigger_sync(true, Some(window), cx);
+                                ws.trigger_sync(true, Some(window), cx);
+                                assert!(ws.sync_queued_rerun);
+                            })
+                        })
+                        .unwrap();
+                    release.notify_one();
+                    let mut saw_pending = false;
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(20))
+                            .await;
+                        let done = ws.update(cx, |ws, _| {
+                            if ws.sync_status == SyncUiStatus::PendingPush {
+                                assert!(ws.snippets.iter().any(|s| s.id == "only-in-cloud"));
+                                assert!(
+                                    ws.snippets.iter().any(|s| s.command == "edited during GET")
+                                );
+                                saw_pending = true;
+                            }
+                            matches!(ws.sync_status, SyncUiStatus::Idle { revision: 2, .. })
+                        });
+                        if done {
+                            break;
+                        }
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "debounced sync did not complete"
+                        );
+                    }
+                    assert!(saw_pending);
+                    {
+                        let requests = &dav.lock().unwrap().requests;
+                        assert_eq!(
+                            requests
+                                .iter()
+                                .filter(|(method, path, _)| method == "PUT"
+                                    && path.ends_with("/manifest.json"))
+                                .count(),
+                            1
+                        );
+                        assert_eq!(
+                            requests
+                                .iter()
+                                .filter(|(method, path, _)| method == "GET"
+                                    && path.ends_with(".mica.enc"))
+                                .count(),
+                            1
+                        );
+                    }
+                    let head = runtime
+                        .block_on(fetch_remote_head(&client, &keys, Some(id)))
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        head.head_bundle.payload.snippets["same-id"].value.command,
+                        "edited during GET"
+                    );
+                    drop(server);
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

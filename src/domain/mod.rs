@@ -5,7 +5,7 @@ pub mod shortcuts;
 pub use credentials::{
     CredentialStore, EncryptedFileCredentialStore, FallbackCredentialStore, MemoryCredentialStore,
     SecretPayload, SystemCredentialStore, build_default_credential_store, host_secret_key,
-    keychain_secret_key,
+    keychain_secret_key, sync_backend_secret_key, sync_vault_key_id,
 };
 pub use models::{
     AppSettings, BUNDLED_MAPLE_FONT_FAMILY, BUNDLED_SARASA_FONT_FAMILY, DEFAULT_DARK_THEME_ID,

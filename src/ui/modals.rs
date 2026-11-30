@@ -44,7 +44,12 @@ use crate::terminal::{TerminalPalette, colors::rgb_to_hsla};
 use crate::ui::fonts::{TerminalFont, font_choices, installed_font_names};
 use crate::ui::theme::{macos_hex, macos_inset_group, macos_segmented_track};
 use crate::ui::theme_catalog::{ThemeCategory, ThemeRegistry, ThemeSpec};
-use crate::ui::workspace::MicaWorkspace;
+use crate::ui::workspace::{MicaWorkspace, SyncUiStatus};
+use crate::sync::{
+    engine::{self, RemoteProbeOutcome, RestoreMode},
+    model::{SyncBackendSecret, SyncConfig, SyncProviderKind},
+};
+use zeroize::Zeroizing;
 
 fn field_block(label: &'static str, control: impl IntoElement, cx: &App) -> gpui_kit::Div {
     v_flex()
@@ -1314,6 +1319,53 @@ pub struct SshHostModalInit {
 
 const ROOT_FOLDER_SENTINEL: &str = "__root__";
 
+fn host_keychain_choices(keychains: &[KeychainEntry]) -> Vec<ModalChoice> {
+    keychains
+        .iter()
+        .map(|kc| {
+            let detail = match kc.kind {
+                KeychainKind::PasswordIdentity => {
+                    if kc.username.is_empty() {
+                        kc.kind.label().to_string()
+                    } else {
+                        format!("{} · {}", kc.kind.label(), kc.username)
+                    }
+                }
+                KeychainKind::SshKey => {
+                    let alg = kc.algorithm.as_deref().unwrap_or("SSH 密钥");
+                    if kc.username.is_empty() {
+                        alg.to_string()
+                    } else {
+                        format!("{alg} · {}", kc.username)
+                    }
+                }
+            };
+            ModalChoice {
+                value: SharedString::from(kc.id.clone()),
+                label: SharedString::from(format!("{} ({detail})", kc.name)),
+            }
+        })
+        .collect()
+}
+
+fn confirm_changed_entry(
+    changed: anyhow::Result<bool>,
+    warned: &Cell<bool>,
+    error: &RefCell<Option<String>>,
+    window: &mut Window,
+) -> bool {
+    let message = match changed {
+        Ok(true) if !warned.replace(true) => {
+            "该条目刚刚被云同步更新，再次点击保存将以当前编辑内容覆盖".into()
+        }
+        Err(err) => format!("读取当前条目失败：{err:#}"),
+        _ => return true,
+    };
+    *error.borrow_mut() = Some(message);
+    window.refresh();
+    false
+}
+
 pub fn open_ssh_host_modal(
     workspace: Entity<MicaWorkspace>,
     init: SshHostModalInit,
@@ -1546,32 +1598,7 @@ pub fn open_ssh_host_modal(
             .detach();
     }
 
-    let kc_opts: Vec<ModalChoice> = keychains
-        .iter()
-        .map(|kc| {
-            let detail = match kc.kind {
-                KeychainKind::PasswordIdentity => {
-                    if kc.username.is_empty() {
-                        kc.kind.label().to_string()
-                    } else {
-                        format!("{} · {}", kc.kind.label(), kc.username)
-                    }
-                }
-                KeychainKind::SshKey => {
-                    let alg = kc.algorithm.as_deref().unwrap_or("SSH 密钥");
-                    if kc.username.is_empty() {
-                        alg.to_string()
-                    } else {
-                        format!("{alg} · {}", kc.username)
-                    }
-                }
-            };
-            ModalChoice {
-                value: SharedString::from(kc.id.clone()),
-                label: SharedString::from(format!("{} ({detail})", kc.name)),
-            }
-        })
-        .collect();
+    let kc_opts = host_keychain_choices(&keychains);
     let kc_select = cx.new(|cx| {
         let mut st = SelectState::new(SearchableVec::new(kc_opts), None, window, cx)
             .searchable(keychains.len() > 5);
@@ -1621,6 +1648,8 @@ pub fn open_ssh_host_modal(
             .detach();
     }
 
+    let initial = Rc::new((editing_node, existing_secrets));
+    let warned = Rc::new(Cell::new(false));
     let error_msg = Rc::new(RefCell::new(Option::<String>::None));
     let first_focus = Cell::new(true);
 
@@ -1636,7 +1665,7 @@ pub fn open_ssh_host_modal(
 
         let inherited_kc_user: Option<String> = (cur_auth == DraftAuthTab::Keychain)
             .then(|| {
-                keychains
+                workspace.read(cx).keychain
                     .iter()
                     .find(|k| k.id == cur_kc)
                     .map(|k| k.username.trim().to_string())
@@ -1704,7 +1733,43 @@ pub fn open_ssh_host_modal(
                     "私钥密码短语（选填）",
                     Input::new(&passphrase_in).mask_toggle(),
                     cx,
-                )),
+                ))
+                .child(small_button("ssh-import-sync-key").label("导入为可同步密钥库凭据").on_click({
+                    let (ws, path_input, phrase_input) = (workspace.clone(), key_path_in.clone(), passphrase_in.clone());
+                    let (selected, select, tab, error) = (selected_kc.clone(), kc_select.clone(), auth_tab.clone(), error_msg.clone());
+                    move |_, window, cx| {
+                        let path = std::path::PathBuf::from(crate::domain::expand_tilde_path(path_input.read(cx).value().trim()));
+                        let passphrase = Some(phrase_input.read(cx).value().to_string()).filter(|s| !s.is_empty());
+                        let imported = (|| -> anyhow::Result<_> {
+                            let pem = std::fs::read_to_string(&path)?;
+                            let meta = inspect_private_key(&pem, passphrase.as_deref())?;
+                            let name = path.file_name().unwrap_or_default().to_string_lossy();
+                            let mut entry = KeychainEntry::new(name, KeychainKind::SshKey, "", "");
+                            entry.algorithm = Some(meta.algorithm);
+                            entry.public_key_openssh = Some(meta.public_key_openssh);
+                            entry.fingerprint_sha256 = Some(meta.fingerprint_sha256);
+                            entry.created_at_unix = Some(current_unix_ts());
+                            Ok((entry, SecretPayload { private_key_pem: Some(pem), passphrase, password: None, proxy_password: None }))
+                        })();
+                        match imported {
+                            Ok((entry, secrets)) => {
+                                let id = entry.id.clone();
+                                if ws.update(cx, |ws, cx| ws.save_keychain(entry, secrets, window, cx)) {
+                                    let choices = host_keychain_choices(&ws.read(cx).keychain);
+                                    select.update(cx, |st, cx| {
+                                        st.set_items(SearchableVec::new(choices), window, cx);
+                                        st.set_selected_value(&id.clone().into(), window, cx);
+                                    });
+                                    *selected.borrow_mut() = id;
+                                    tab.set(DraftAuthTab::Keychain);
+                                    *error.borrow_mut() = None;
+                                }
+                            }
+                            Err(err) => *error.borrow_mut() = Some(format!("导入私钥失败：{err:#}")),
+                        }
+                        window.refresh();
+                    }
+                })),
             DraftAuthTab::KeyInline => v_flex()
                 .gap_3p5()
                 .child(field_block(
@@ -1746,7 +1811,7 @@ pub fn open_ssh_host_modal(
                             }),
                     );
 
-                if keychains.is_empty() {
+                if workspace.read(cx).keychain.is_empty() {
                     v_flex()
                         .gap_2()
                         .child(
@@ -1849,7 +1914,8 @@ pub fn open_ssh_host_modal(
             let selected_kc = selected_kc.clone();
             let selected_jump = selected_jump.clone();
             let error_msg = error_msg.clone();
-            let kc_snapshot = keychains.clone();
+            let initial = initial.clone();
+            let warned = warned.clone();
 
             Rc::new(move |connect_now: bool, window: &mut Window, cx: &mut App| {
                 let host_val = host_in.read(cx).value().trim().to_string();
@@ -1902,7 +1968,7 @@ pub fn open_ssh_host_modal(
                 let mut user_val = user_in.read(cx).value().trim().to_string();
                 if user_val.is_empty() {
                     let kc_has_user = match &auth {
-                        SshAuthConfig::Keychain { keychain_id } => kc_snapshot
+                        SshAuthConfig::Keychain { keychain_id } => ws.read(cx).keychain
                             .iter()
                             .find(|k| &k.id == keychain_id)
                             .is_some_and(|k| !k.username.trim().is_empty()),
@@ -1979,6 +2045,12 @@ pub fn open_ssh_host_modal(
                     })),
                 };
 
+                if let Some(original) = &initial.0 {
+                    let current = ws.read(cx);
+                    let changed = current.credentials.get_payload(&crate::domain::host_secret_key(&nid))
+                        .map(|secret| current.hosts.get(&nid) != Some(original) || secret.unwrap_or_default() != initial.1);
+                    if !confirm_changed_entry(changed, &warned, &error_msg, window) { return; }
+                }
                 let saved_id = node.id.clone();
                 let saved_ok = ws.update(cx, |ws, cx| {
                     ws.save_host_node(node, secrets, window, cx)
@@ -2251,6 +2323,8 @@ pub fn open_keychain_modal(
 
     let kind_cell = Rc::new(Cell::new(init_kind));
     let error_msg = Rc::new(RefCell::new(Option::<String>::None));
+    let initial_secret = Rc::new(existing_secrets);
+    let warned = Rc::new(Cell::new(false));
     let base_entry = editing.unwrap_or_else(|| KeychainEntry::new("", init_kind, "", ""));
 
     window.open_dialog(cx, move |dialog, _, cx| {
@@ -2260,6 +2334,8 @@ pub fn open_keychain_modal(
         let ws = workspace.clone();
         let ws_gen = workspace.clone();
         let ws_deploy = workspace.clone();
+        let initial_secret = initial_secret.clone();
+        let warned = warned.clone();
         let base_entry = base_entry.clone();
         let n_in = name_in.clone();
         let n_import = name_in.clone();
@@ -2618,6 +2694,13 @@ pub fn open_keychain_modal(
                                     proxy_password: None,
                                 };
 
+                                if is_edit {
+                                    let current = ws.read(cx);
+                                    let changed = current.credentials.get_payload(&crate::domain::keychain_secret_key(&base_entry.id))
+                                        .map(|secret| current.keychain.iter().find(|k| k.id == base_entry.id) != Some(&base_entry)
+                                            || secret.unwrap_or_default() != *initial_secret);
+                                    if !confirm_changed_entry(changed, &warned, &err_save, window) { return; }
+                                }
                                 let saved_ok = ws.update(cx, |ws, cx| {
                                     ws.save_keychain(entry, payload, window, cx)
                                 });
@@ -3119,6 +3202,8 @@ pub fn open_snippet_modal(
         }
         s
     });
+    let initial = Rc::new(editing);
+    let warned = Rc::new(Cell::new(false));
     let auto_enter = Rc::new(Cell::new(init_auto));
     let error_msg = Rc::new(RefCell::new(Option::<String>::None));
 
@@ -3130,6 +3215,8 @@ pub fn open_snippet_modal(
         let err_save = error_msg.clone();
         let ws = workspace.clone();
         let id_save = sid.clone();
+        let initial = initial.clone();
+        let warned = warned.clone();
         let t_in = title_in.clone();
         let g_in = group_in.clone();
         let c_in = cmd_in.clone();
@@ -3193,6 +3280,19 @@ pub fn open_snippet_modal(
                                         Some("请填写片段名称和命令内容".into());
                                     window.refresh();
                                     return;
+                                }
+                                if let Some(original) = initial.as_ref() {
+                                    let changed =
+                                        ws.read(cx).snippets.iter().find(|s| s.id == id_save)
+                                            != Some(original);
+                                    if !confirm_changed_entry(
+                                        Ok(changed),
+                                        &warned,
+                                        &err_save,
+                                        window,
+                                    ) {
+                                        return;
+                                    }
                                 }
                                 let item = SnippetItem {
                                     id: id_save.clone(),
@@ -3421,6 +3521,7 @@ pub enum SettingsTab {
     Themes,
     General,
     Shortcuts,
+    Sync,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3520,6 +3621,435 @@ fn render_theme_preview_card(
         .into_any_element()
 }
 
+struct SyncSettingsForm {
+    draft: RefCell<SyncConfig>,
+    device: Entity<InputState>,
+    endpoint: Entity<InputState>,
+    prefix: Entity<InputState>,
+    region: Entity<InputState>,
+    bucket: Entity<InputState>,
+    user: Entity<InputState>,
+    secret: Entity<InputState>,
+    password: Entity<InputState>,
+    testing: Cell<bool>,
+    probe_result: RefCell<Option<Result<String, String>>>,
+}
+
+impl SyncSettingsForm {
+    fn new(workspace: &Entity<MicaWorkspace>, window: &mut Window, cx: &mut App) -> Self {
+        let ws = workspace.read(cx);
+        let config = ws.sync_config.clone();
+        let cached = engine::cached_backend_secret(ws.credentials.as_ref());
+        let mut input = |value: &str, placeholder: &'static str, masked: bool| {
+            cx.new(|cx| {
+                let mut state = InputState::new(window, cx)
+                    .placeholder(placeholder)
+                    .masked(masked);
+                state.set_value(value.to_owned(), window, cx);
+                state
+            })
+        };
+        let form = Self {
+            device: input(&config.device_name, "本机设备名", false),
+            endpoint: input(&config.endpoint, "https://…", false),
+            prefix: input(&config.remote_prefix, "MicaTerm", false),
+            region: input(&config.region, "服务商提供的地域标识", false),
+            bucket: input(&config.bucket, "Bucket 名称", false),
+            user: input(&config.username_or_access_key, "", false),
+            secret: input(
+                cached
+                    .as_ref()
+                    .ok()
+                    .and_then(|s| s.as_ref())
+                    .map_or("", |s| &s.password_or_secret_key),
+                "",
+                true,
+            ),
+            password: input("", "已解锁的设备可留空", true),
+            draft: RefCell::new(config),
+            testing: Cell::new(false),
+            probe_result: RefCell::new(cached.err().map(|e| Err(e.to_string()))),
+        };
+        if workspace.read(cx).sync_timeline.is_empty()
+            && (workspace.read(cx).sync_config.enabled
+                || workspace.read(cx).paths.sync_backups_dir.exists())
+        {
+            workspace.update(cx, |ws, cx| ws.refresh_sync_timeline(window, cx));
+        }
+        form
+    }
+
+    fn values(&self, ws: &MicaWorkspace, cx: &App) -> (SyncConfig, SyncBackendSecret) {
+        let draft = self.draft.borrow().clone();
+        let endpoint: String = self.endpoint.read(cx).value().trim().into();
+        let remote_prefix: String = self.prefix.read(cx).value().trim().into();
+        let region: String = self.region.read(cx).value().trim().into();
+        let bucket: String = self.bucket.read(cx).value().trim().into();
+        let same_target = draft.provider == ws.sync_config.provider
+            && endpoint == ws.sync_config.endpoint
+            && remote_prefix == ws.sync_config.remote_prefix
+            && region == ws.sync_config.region
+            && bucket == ws.sync_config.bucket;
+        let raw_device = self.device.read(cx).value().trim().to_string();
+        let device_name = if raw_device.is_empty() {
+            ws.sync_config.device_name.clone()
+        } else {
+            raw_device
+        };
+        let config = SyncConfig {
+            vault_id: same_target
+                .then(|| ws.sync_config.vault_id.clone())
+                .flatten(),
+            device_name,
+            endpoint,
+            remote_prefix,
+            region,
+            bucket,
+            username_or_access_key: self.user.read(cx).value().trim().into(),
+            ..draft
+        };
+        (
+            config,
+            SyncBackendSecret {
+                password_or_secret_key: self.secret.read(cx).value().to_string(),
+            },
+        )
+    }
+
+    fn test_connection(self: &Rc<Self>, ws: &MicaWorkspace, window: &mut Window, cx: &mut App) {
+        let (config, secret) = self.values(ws, cx);
+        self.testing.set(true);
+        self.probe_result.replace(None);
+        let http = ws.sync_http.clone();
+        let job = ws
+            .tokio_handle()
+            .spawn(async move { engine::probe_remote_target(&config, &secret, http).await });
+        let form = self.clone();
+        window
+            .spawn(cx, async move |cx| {
+                let result = job
+                    .await
+                    .map_err(engine::storage_error)
+                    .and_then(|r| r)
+                    .map(|r| match r {
+                        RemoteProbeOutcome::EmptyReady => {
+                            "连接成功，远端目录为空。保存后将创建加密金库。".into()
+                        }
+                        RemoteProbeOutcome::ExistingVault {
+                            vault_id,
+                            head_revision,
+                        } => format!(
+                            "连接成功，检测到已有金库 {} · r{head_revision}",
+                            vault_id.chars().take(8).collect::<String>()
+                        ),
+                    })
+                    .map_err(|e| e.to_string());
+                let _ = cx.update(|window, cx| {
+                    window.push_notification(
+                        match &result {
+                            Ok(message) => Notification::success(message.clone()),
+                            Err(message) => Notification::error(message.clone()),
+                        },
+                        cx,
+                    );
+                    form.probe_result.replace(Some(result));
+                    form.testing.set(false);
+                    window.refresh();
+                });
+            })
+            .detach();
+        window.refresh();
+    }
+
+    fn render(self: &Rc<Self>, workspace: &Entity<MicaWorkspace>, cx: &App) -> gpui_kit::Div {
+        use SyncProviderKind::*;
+        let ws = workspace.read(cx);
+        let draft = self.draft.borrow();
+        let provider = draft.provider;
+        let busy = matches!(ws.sync_status, SyncUiStatus::Syncing(_));
+        let enabled = ws.sync_config.enabled;
+        let bound = ws.sync_config.vault_id.as_deref();
+        let (icon, _) = ws.sync_status.caption();
+        let description = match &ws.sync_status {
+            SyncUiStatus::Disabled => "此设备尚未开启同步".into(),
+            SyncUiStatus::Locked => "同步已锁定，请填写当前主密码并保存以解锁".into(),
+            SyncUiStatus::Syncing(action) => format!("{action}进行中…"),
+            SyncUiStatus::Error(msg) => msg.clone(),
+            SyncUiStatus::PendingPush => "有本地修改待同步".into(),
+            SyncUiStatus::Idle {
+                revision,
+                last_sync_ms,
+            } => {
+                let time = last_sync_ms
+                    .and_then(chrono::DateTime::from_timestamp_millis)
+                    .map(|t| {
+                        format!(
+                            " · {}",
+                            t.with_timezone(&chrono::Local).format("%m-%d %H:%M:%S")
+                        )
+                    })
+                    .unwrap_or_default();
+                format!("已同步 · r{revision}{time}")
+            }
+        };
+        let row = || h_flex().w_full().min_w_0().flex_wrap().gap_2();
+        let card = |name| {
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .gap_3()
+                .p_3()
+                .rounded_md()
+                .border_1()
+                .border_color(cx.theme().border)
+                .child(settings_heading(name))
+        };
+        let hint = |s: &str| {
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(s.to_owned())
+        };
+
+        let now_ws = workspace.clone();
+        let history_ws = workspace.clone();
+        let rotate_ws = workspace.clone();
+        let disable_ws = workspace.clone();
+        let status = card("同步状态与快捷操作")
+            .child(
+                h_flex()
+                    .gap_2()
+                    .min_w_0()
+                    .items_center()
+                    .child(Icon::new(icon).small())
+                    .child(div().min_w_0().flex_1().text_sm().child(description))
+                    .children(bound.map(|id| {
+                        hint(&format!("金库 {}", id.chars().take(8).collect::<String>()))
+                    })),
+            )
+            .child(field_block("本机设备名", Input::new(&self.device), cx))
+            .child(
+                row()
+                    .child(
+                        small_button("sync-now")
+                            .label("立即同步")
+                            .disabled(!enabled)
+                            .on_click(move |_, window, cx| {
+                                now_ws.update(cx, |ws, cx| ws.trigger_sync(true, Some(window), cx))
+                            }),
+                    )
+                    .child(
+                        small_button("sync-history")
+                            .label(if ws.sync_timeline_loading {
+                                "正在读取…"
+                            } else {
+                                "刷新历史快照"
+                            })
+                            .disabled(ws.sync_timeline_loading)
+                            .on_click(move |_, window, cx| {
+                                history_ws.update(cx, |ws, cx| ws.refresh_sync_timeline(window, cx))
+                            }),
+                    )
+                    .when(bound.is_some(), |row| {
+                        row.child(
+                            small_button("sync-rotate")
+                                .label("修改同步主密码…")
+                                .disabled(busy || !enabled)
+                                .on_click(move |_, window, cx| {
+                                    open_rotate_sync_password(rotate_ws.clone(), window, cx)
+                                }),
+                        )
+                    })
+                    .when(enabled, |row| {
+                        row.child(
+                            small_button("sync-disable")
+                                .label("在此设备停用同步")
+                                .disabled(busy)
+                                .on_click(move |_, window, cx| {
+                                    disable_ws.update(cx, |ws, cx| ws.disable_sync(window, cx))
+                                }),
+                        )
+                    }),
+            );
+
+        let presets = [
+            JianguoyunWebDav,
+            GenericWebDav,
+            TencentCos,
+            AliyunOss,
+            QiniuKodo,
+            GenericS3,
+        ];
+        let providers = row().children(presets.into_iter().enumerate().map(|(ix, kind)| {
+            let form = self.clone();
+            choice_button(("sync-provider", ix), provider == kind, cx)
+                .label(kind.label())
+                .on_click(move |_, window, cx| {
+                    let mut draft = form.draft.borrow_mut();
+                    if draft.provider != kind {
+                        draft.provider = kind;
+                        draft.path_style = kind.default_path_style();
+                        form.endpoint
+                            .update(cx, |s, cx| s.set_value(kind.default_endpoint(), window, cx));
+                        form.secret.update(cx, |s, cx| s.set_value("", window, cx));
+                        form.user.update(cx, |s, cx| s.set_value("", window, cx));
+                        form.probe_result.replace(None);
+                        window.refresh();
+                    }
+                })
+        }));
+        let path_form = self.clone();
+        let probe = self.clone();
+        let save = self.clone();
+        let probe_ws = workspace.clone();
+        let save_ws = workspace.clone();
+        let service = card("云存储服务与端到端加密配置").child(providers)
+            .when(!provider.is_webdav(), |el| el
+                .child(field_block("地域 Region", Input::new(&self.region), cx))
+                .child(field_block("存储桶 Bucket（腾讯 COS 请含 -APPID）", Input::new(&self.bucket), cx)))
+            .child(field_block(if provider.is_webdav() { "WebDAV 服务地址" } else { "自定义 Endpoint（选填，留空按地域自动生成）" }, Input::new(&self.endpoint), cx))
+            .child(field_block(if provider.is_webdav() { "同步子目录（如 MicaTerm）" } else { "同步目录前缀" }, Input::new(&self.prefix), cx))
+            .child(field_block(if provider.is_webdav() { "用户名 / 邮箱" } else { "AccessKey ID" }, Input::new(&self.user), cx))
+            .child(field_block(if provider.is_webdav() { "应用密码 / 访问密码" } else { "SecretAccessKey" }, Input::new(&self.secret).mask_toggle(), cx))
+            .when(provider == GenericS3, |el| el.child(Switch::new("sync-path-style").label("使用 Path-Style 寻址（MinIO 等自建服务开启）")
+                .checked(draft.path_style).on_change(move |v, window, _| { path_form.draft.borrow_mut().path_style = *v; window.refresh(); })))
+            .when(provider == JianguoyunWebDav, |el| el.child(hint("坚果云请填写「安全选项 -> 第三方应用管理」生成的应用密码，且必须指定子文件夹").text_color(cx.theme().primary)))
+            .child(field_block("同步加密主密码", Input::new(&self.password).mask_toggle(), cx))
+            .child(hint("所有密码与私钥在上传前均在本地经 Argon2id + XChaCha20-Poly1305 加密，云服务商无法解密；多台设备请输入同一主密码"))
+            .child(row().child(small_button("sync-probe").label(if self.testing.get() { "测试中…" } else { "测试连接" }).disabled(self.testing.get())
+                .on_click(move |_, window, cx| probe_ws.update(cx, |ws, cx| probe.test_connection(ws, window, cx))))
+                .child(small_button("sync-save").primary().label(if enabled { "保存并立即同步" } else { "保存并开启云同步" }).disabled(busy)
+                .on_click(move |_, window, cx| {
+                    let (config, secret) = save.values(save_ws.read(cx), cx);
+                    let password = Zeroizing::new(save.password.read(cx).value().to_string());
+                    save_ws.update(cx, |ws, cx| ws.pair_sync(config, secret, password, window, cx));
+                })))
+            .children(self.probe_result.borrow().as_ref().map(|r| match r {
+                Ok(msg) => hint(msg), Err(msg) => error_banner_el(msg.clone(), cx),
+            }));
+        let auto = self.clone();
+        let scopes = [
+            ("主机与分组（含密码与内联私钥）", draft.scopes.hosts),
+            ("身份与 SSH 密钥库", draft.scopes.keychain),
+            ("快捷命令片段", draft.scopes.snippets),
+            ("外观偏好与自定义主题", draft.scopes.settings_themes),
+        ];
+        let policy = card("同步策略与数据范围")
+            .child(
+                Switch::new("sync-auto")
+                    .checked(draft.auto_sync)
+                    .label("自动同步")
+                    .on_change(move |v, window, _| {
+                        auto.draft.borrow_mut().auto_sync = *v;
+                        window.refresh();
+                    }),
+            )
+            .child(hint(&format!(
+                "保存后生效。启动时拉取，本地修改 5 秒后上传，后台每 {} 秒检查一次。",
+                draft.poll_interval_secs.max(60)
+            )))
+            .children(
+                scopes
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, (label, checked))| {
+                        let form = self.clone();
+                        Checkbox::new(("sync-scope", ix))
+                            .label(label)
+                            .checked(checked)
+                            .on_change(move |v, window, _| {
+                                let scopes = &mut form.draft.borrow_mut().scopes;
+                                match ix {
+                                    0 => scopes.hosts = *v,
+                                    1 => scopes.keychain = *v,
+                                    2 => scopes.snippets = *v,
+                                    _ => scopes.settings_themes = *v,
+                                }
+                                window.refresh();
+                            })
+                    }),
+            );
+        let history = card("时间节点历史快照")
+            .when(ws.sync_timeline.is_empty(), |el| el.child(hint(if ws.sync_timeline_loading { "正在读取历史快照…" } else { "点击「刷新历史快照」查看云端节点与本机保护点。" })))
+            .children(ws.sync_timeline.iter().enumerate().map(|(ix, item)| {
+                let merge_ws = workspace.clone();
+                let rollback_ws = workspace.clone();
+                let merge = item.source.clone();
+                let rollback = item.source.clone();
+                let label = item.label.clone();
+                v_flex().w_full().min_w_0().gap_2().border_t_1().border_color(cx.theme().border).pt_2()
+                    .child(div().text_xs().child(label.clone()))
+                    .when(item.can_restore, |el| el.child(row()
+                        .child(small_button(("sync-find-missing", ix)).label("合并找回缺失项").disabled(busy)
+                            .on_click(move |_, window, cx| merge_ws.update(cx, |ws, cx| ws.restore_snapshot(merge.clone(), RestoreMode::MergeMissing, window, cx))))
+                        .child(small_button(("sync-rollback", ix)).label("完整回滚…").disabled(busy)
+                            .on_click(move |_, window, cx| {
+                                let (ws, source) = (rollback_ws.clone(), rollback.clone());
+                                open_confirm_dialog("完整回滚到此节点", format!("将自动备份此设备当前状态，并将已启用的数据范围整体还原至「{label}」。该节点之后新增的条目将被移除。"), "备份并完整回滚", window, cx,
+                                    move |window, cx| ws.update(cx, |ws, cx| ws.restore_snapshot(source.clone(), RestoreMode::FullRollback, window, cx)));
+                            }))))
+            }));
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .gap_4()
+            .child(status)
+            .child(service)
+            .child(policy)
+            .child(history)
+    }
+}
+
+fn open_rotate_sync_password(workspace: Entity<MicaWorkspace>, window: &mut Window, cx: &mut App) {
+    let input = cx.new(|cx| InputState::new(window, cx).masked(true));
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let ws = workspace.clone();
+        let password = input.clone();
+        modal_shell(dialog, cx)
+            .title("修改同步主密码")
+            .w(px(440.))
+            .child(
+                dialog_body()
+                    .child(field_block(
+                        "新同步主密码",
+                        Input::new(&input).mask_toggle(),
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .child("其他设备需要使用新主密码解锁。旧快照仍由旧密钥加密。"),
+                    ),
+            )
+            .footer(
+                modal_footer(cx)
+                    .child(
+                        footer_button("sync-rotate-cancel")
+                            .label("取消")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        footer_button("sync-rotate-ok")
+                            .primary()
+                            .label("修改主密码")
+                            .on_click(move |_, window, cx| {
+                                let value = Zeroizing::new(password.read(cx).value().to_string());
+                                if value.trim().is_empty() {
+                                    window.push_notification(
+                                        Notification::error("请填写新的同步主密码"),
+                                        cx,
+                                    );
+                                    return;
+                                }
+                                window.close_dialog(cx);
+                                ws.update(cx, |ws, cx| ws.rotate_sync_password(value, window, cx));
+                            }),
+                    ),
+            )
+    });
+}
+
 pub fn open_settings_modal(
     workspace: Entity<MicaWorkspace>,
     paths: AppPaths,
@@ -3588,11 +4118,13 @@ pub fn open_settings_modal_at(
         .detach();
     });
 
+    let sync_form = std::cell::OnceCell::new();
     let settings_content = move |content: DialogContent, window: &mut Window, cx: &mut App| {
         let pages = [
             (SettingsTab::Themes, "外观与主题", LucideIcon::Palette),
             (SettingsTab::General, "通用与终端", LucideIcon::Terminal),
             (SettingsTab::Shortcuts, "快捷键", LucideIcon::Keyboard),
+            (SettingsTab::Sync, "数据云同步", LucideIcon::ShieldCheck),
         ];
         let current = active_page.get();
         let nav_style = ButtonCustomVariant::new(cx)
@@ -3652,6 +4184,7 @@ pub fn open_settings_modal_at(
                 "通用与终端",
                 "配置等宽字体度量、输出高亮、缓存行数与运行诊断",
             ),
+            SettingsTab::Sync => ("数据云同步", "端到端加密同步主机、密钥、片段与主题配置，支持多端无损合并与时间点回滚"),
             SettingsTab::Shortcuts => ("快捷键", "管理工作区与终端全局快捷键绑定"),
         };
         let inset = if window.viewport_size().width < px(900.) {
@@ -3704,6 +4237,11 @@ pub fn open_settings_modal_at(
             )
         };
         match current {
+            SettingsTab::Sync => {
+                let form = sync_form
+                    .get_or_init(|| Rc::new(SyncSettingsForm::new(&workspace, window, cx)));
+                return page(form.render(&workspace, cx).into_any_element());
+            }
             SettingsTab::Shortcuts => return page(recorder.clone().into_any_element()),
             SettingsTab::Themes => {
                 let cur = workspace.read(cx).settings.clone();

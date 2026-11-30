@@ -16,17 +16,21 @@ use crate::domain::{
 
 const KV_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("mica_workspace_kv");
 
-const KEY_HOSTS: &str = "hosts_tree_v1";
-const KEY_KEYCHAIN: &str = "keychain_entries_v1";
-const KEY_SNIPPETS: &str = "snippets_v1";
+pub const KEY_HOSTS: &str = "hosts_tree_v1";
+pub const KEY_KEYCHAIN: &str = "keychain_entries_v1";
+pub const KEY_SNIPPETS: &str = "snippets_v1";
 const KEY_RECENT_HOSTS: &str = "recent_host_ids_v1";
-const KEY_SETTINGS: &str = "app_settings_v1";
+pub const KEY_SETTINGS: &str = "app_settings_v1";
+pub const KEY_SYNC_CONFIG: &str = "sync_config_v1";
+pub const KEY_SYNC_META: &str = "sync_meta_v1";
 
 #[derive(Debug, Clone)]
 pub struct AppPaths {
     pub root_dir: PathBuf,
     pub db_path: PathBuf,
     pub secrets_dir: PathBuf,
+    pub sync_dir: PathBuf,
+    pub sync_backups_dir: PathBuf,
     pub syntaxes_dir: PathBuf,
     pub themes_dir: PathBuf,
     pub known_hosts_path: PathBuf,
@@ -67,6 +71,8 @@ impl AppPaths {
 
         Ok(Self {
             db_path: root_dir.join("workspace.redb"),
+            sync_dir: root_dir.join("sync"),
+            sync_backups_dir: root_dir.join("sync_backups"),
             known_hosts_path: root_dir.join("known_hosts"),
             runtime_log_path: logs_dir.join("mica-term.log"),
             crash_log_path: logs_dir.join("crash.log"),
@@ -95,6 +101,8 @@ pub struct WorkspaceSnapshot {
     pub hosts: HostTree,
     pub keychain: Vec<KeychainEntry>,
     pub snippets: Vec<SnippetItem>,
+    #[serde(default)]
+    pub snippets_initialized: bool,
     pub recent_host_ids: Vec<String>,
     pub settings: AppSettings,
 }
@@ -120,14 +128,14 @@ impl WorkspaceStore {
     }
 
     pub fn load_snapshot(&self) -> Result<WorkspaceSnapshot> {
-        let hosts: HostTree = self.read_json(KEY_HOSTS)?.unwrap_or_default();
-        let keychain: Vec<KeychainEntry> = self.read_json(KEY_KEYCHAIN)?.unwrap_or_default();
-        let snippets: Vec<SnippetItem> = match self.read_json(KEY_SNIPPETS)? {
-            Some(items) => items,
-            None => default_starter_snippets(),
-        };
-        let recent_host_ids: Vec<String> = self.read_json(KEY_RECENT_HOSTS)?.unwrap_or_default();
-        let raw = self.read_json::<serde_json::Value>(KEY_SETTINGS)?;
+        let table = self.db.begin_read()?.open_table(KV_TABLE)?;
+        let hosts = read_json(&table, KEY_HOSTS)?.unwrap_or_default();
+        let keychain = read_json(&table, KEY_KEYCHAIN)?.unwrap_or_default();
+        let stored_snippets = read_json(&table, KEY_SNIPPETS)?;
+        let snippets_initialized = stored_snippets.is_some();
+        let snippets = stored_snippets.unwrap_or_else(default_starter_snippets);
+        let recent_host_ids = read_json(&table, KEY_RECENT_HOSTS)?.unwrap_or_default();
+        let raw = read_json::<serde_json::Value>(&table, KEY_SETTINGS)?;
         let explicit_right_click = raw
             .as_ref()
             .is_some_and(|v| v.get("right_click_action").is_some());
@@ -169,69 +177,125 @@ impl WorkspaceStore {
             hosts,
             keychain,
             snippets,
+            snippets_initialized,
             recent_host_ids,
             settings,
         })
     }
 
     pub fn save_hosts(&self, hosts: &HostTree) -> Result<()> {
-        self.write_json(KEY_HOSTS, hosts)
+        self.write_kv_json(KEY_HOSTS, hosts)
     }
 
     pub fn save_keychain(&self, keychain: &[KeychainEntry]) -> Result<()> {
-        self.write_json(KEY_KEYCHAIN, &keychain)
+        self.write_kv_json(KEY_KEYCHAIN, keychain)
     }
 
     pub fn save_snippets(&self, snippets: &[SnippetItem]) -> Result<()> {
-        self.write_json(KEY_SNIPPETS, &snippets)
+        self.write_kv_json(KEY_SNIPPETS, snippets)
     }
 
     pub fn save_recent_hosts(&self, ids: &[String]) -> Result<()> {
-        self.write_json(KEY_RECENT_HOSTS, &ids)
+        self.write_kv_json(KEY_RECENT_HOSTS, ids)
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
-        self.write_json(KEY_SETTINGS, settings)
+        self.write_kv_json(KEY_SETTINGS, settings)
     }
 
-    fn read_json<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
-        let read_txn = self.db.begin_read()?;
-        let table = read_txn.open_table(KV_TABLE)?;
-        let Some(guard) = table.get(key)? else {
-            return Ok(None);
-        };
-        let value = serde_json::from_slice::<T>(guard.value())?;
-        Ok(Some(value))
+    pub fn read_kv_json<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+        read_json(&self.db.begin_read()?.open_table(KV_TABLE)?, key)
     }
 
-    fn write_json<T: Serialize + ?Sized>(&self, key: &str, value: &T) -> Result<()> {
+    pub fn write_kv_json<T: Serialize + ?Sized>(&self, key: &str, value: &T) -> Result<()> {
         let bytes = serde_json::to_vec(value)?;
+        self.commit_kv_batch(&[(key, Some(&bytes))])
+    }
+
+    pub fn commit_kv_batch(&self, ops: &[(&str, Option<&[u8]>)]) -> Result<()> {
         let write_txn = self.db.begin_write()?;
         {
             let mut table = write_txn.open_table(KV_TABLE)?;
-            table.insert(key, bytes.as_slice())?;
+            for &(key, value) in ops {
+                match value {
+                    Some(bytes) => {
+                        table.insert(key, bytes)?;
+                    }
+                    None => {
+                        table.remove(key)?;
+                    }
+                }
+            }
         }
         write_txn.commit()?;
         Ok(())
     }
 }
 
-fn default_starter_snippets() -> Vec<SnippetItem> {
-    vec![
-        SnippetItem::new(
+fn read_json<T: DeserializeOwned>(
+    table: &redb::ReadOnlyTable<&str, &[u8]>,
+    key: &str,
+) -> Result<Option<T>> {
+    let Some(guard) = table.get(key)? else {
+        return Ok(None);
+    };
+    Ok(Some(serde_json::from_slice(guard.value())?))
+}
+
+pub(crate) fn default_starter_snippets() -> Vec<SnippetItem> {
+    [
+        (
+            "builtin-snippet-sys-overview",
             "系统资源概览",
             "常用诊断",
             "uname -a && uptime && df -h",
             true,
         ),
-        SnippetItem::new("查看监听端口", "网络排查", "ss -tulnp", true),
-        SnippetItem::new(
+        (
+            "builtin-snippet-listen-ports",
+            "查看监听端口",
+            "网络排查",
+            "ss -tulnp",
+            true,
+        ),
+        (
+            "builtin-snippet-docker-ps",
             "Docker 容器状态",
             "容器运维",
             "docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'",
             true,
         ),
     ]
+    .into_iter()
+    .map(|(id, title, group, command, auto_enter)| SnippetItem {
+        id: id.into(),
+        title: title.into(),
+        group: group.into(),
+        command: command.into(),
+        auto_enter,
+    })
+    .collect()
+}
+
+pub fn canonicalize_legacy_starter_snippets(snippets: &mut [SnippetItem]) -> bool {
+    let starters = default_starter_snippets();
+    let mut changed = false;
+    for starter in &starters {
+        if snippets.iter().any(|s| s.id == starter.id) {
+            continue;
+        }
+        if let Some(item) = snippets.iter_mut().find(|s| {
+            !starters.iter().any(|builtin| builtin.id == s.id)
+                && s.title == starter.title
+                && s.group == starter.group
+                && s.command == starter.command
+                && s.auto_enter == starter.auto_enter
+        }) {
+            item.id.clone_from(&starter.id);
+            changed = true;
+        }
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -239,6 +303,46 @@ mod tests {
     use super::*;
     use crate::domain::{DoubleClickAction, HostNode, ShortcutAction, ShortcutChord, ShortcutConfig};
     use gpui_kit::Keystroke;
+
+    #[test]
+    fn batch_distinguishes_uninitialized_and_explicitly_empty_snippets() {
+        let dir = std::env::temp_dir().join(format!("mica-kv-{}", uuid::Uuid::new_v4()));
+        let paths = AppPaths::from_root(&dir).unwrap();
+        let store = WorkspaceStore::open(&paths.db_path).unwrap();
+        let fresh = store.load_snapshot().unwrap();
+        assert!(!fresh.snippets_initialized);
+        assert_eq!(fresh.snippets, default_starter_snippets());
+        store
+            .commit_kv_batch(&[(KEY_SNIPPETS, Some(b"[]")), (KEY_SYNC_META, Some(b"7"))])
+            .unwrap();
+        let cleared = store.load_snapshot().unwrap();
+        assert!(cleared.snippets_initialized && cleared.snippets.is_empty());
+        store
+            .commit_kv_batch(&[(KEY_SNIPPETS, None), (KEY_SYNC_META, Some(b"bad json"))])
+            .unwrap();
+        assert!(!store.load_snapshot().unwrap().snippets_initialized);
+        assert!(store.read_kv_json::<u64>(KEY_SYNC_META).is_err());
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn canonicalization_requires_all_four_fields_and_an_unused_builtin_id() {
+        let originals = default_starter_snippets();
+        let mut legacy = originals.clone();
+        for s in &mut legacy {
+            s.id = uuid::Uuid::new_v4().to_string();
+        }
+        let duplicate = legacy[0].clone();
+        legacy.push(duplicate.clone());
+        legacy[1].auto_enter = false;
+        legacy[2].command.push(' ');
+        let untouched = legacy[1..].to_vec();
+        assert!(canonicalize_legacy_starter_snippets(&mut legacy));
+        assert_eq!(legacy[0], originals[0]);
+        assert_eq!(legacy[1..], untouched);
+        assert!(!canonicalize_legacy_starter_snippets(&mut legacy));
+    }
 
     #[test]
     fn legacy_font_size_migration_only_updates_the_old_default_once() {
@@ -254,7 +358,7 @@ mod tests {
             legacy.as_object_mut().unwrap().remove("double_click_action");
             legacy.as_object_mut().unwrap().remove("shortcuts");
             legacy.as_object_mut().unwrap().remove("debug_logging");
-            store.write_json(KEY_SETTINGS, &legacy).unwrap();
+            store.write_kv_json(KEY_SETTINGS, &legacy).unwrap();
 
             let settings = store.load_snapshot().unwrap().settings;
             assert_eq!(settings.font_size, expected);
@@ -262,7 +366,7 @@ mod tests {
             assert_eq!(settings.double_click_action, DoubleClickAction::SelectWord);
             assert_eq!(settings.shortcuts, ShortcutConfig::default());
             assert!(!settings.debug_logging);
-            assert_eq!(store.read_json(KEY_SETTINGS).unwrap(), Some(settings));
+            assert_eq!(store.read_kv_json(KEY_SETTINGS).unwrap(), Some(settings));
         }
         let settings = AppSettings {
             font_size: 14.0,
@@ -293,13 +397,13 @@ mod tests {
                 fields.insert("right_click_action".into(), serde_json::json!(action));
             }
             fields.insert("double_click_action".into(), serde_json::json!(legacy));
-            store.write_json(KEY_SETTINGS, &raw).unwrap();
+            store.write_kv_json(KEY_SETTINGS, &raw).unwrap();
             let mut settings = store.load_snapshot().unwrap().settings;
             assert_eq!(settings.right_click_action, expected);
             assert!(settings.mouse_v2_migrated);
             assert!(!settings.copy_on_select);
             assert_eq!(
-                store.read_json(KEY_SETTINGS).unwrap(),
+                store.read_kv_json(KEY_SETTINGS).unwrap(),
                 Some(settings.clone())
             );
             settings.right_click_action = ContextMenu;

@@ -485,28 +485,31 @@ fn settings_and_business_dialogs_render_with_readable_chrome() {
                         window.resize(viewport);
                         window.bounds_changed(cx);
                         assert_eq!(window.viewport_size(), viewport);
-                        workspace.update(cx, |ws, cx| ws.set_dark_mode(w == 1320., window, cx));
-                        for tab in [
-                            SettingsTab::Themes,
-                            SettingsTab::General,
-                            SettingsTab::Shortcuts,
-                        ] {
-                            open_settings_modal_at(
-                                workspace.clone(),
-                                paths.clone(),
-                                tab,
-                                window,
-                                cx,
-                            );
-                            assert!(window.has_active_dialog(cx));
-                            window.refresh();
-                            window.draw(cx).clear(cx);
-                            let top = (h - modal_h) / 2.;
-                            let right = (w + modal_w) / 2.;
-                            click(point(px(right - 52.), px(top + 20.)), window, cx);
-                            assert!(window.has_active_dialog(cx), "header inside {tab:?}");
-                            click(point(px(right - 20.), px(top + 20.)), window, cx);
-                            assert!(!window.has_active_dialog(cx), "close {tab:?} at {w}×{h}");
+                        for dark in [w != 1320., w == 1320.] {
+                            workspace.update(cx, |ws, cx| ws.set_dark_mode(dark, window, cx));
+                            for tab in [
+                                SettingsTab::Themes,
+                                SettingsTab::General,
+                                SettingsTab::Shortcuts,
+                                SettingsTab::Sync,
+                            ] {
+                                open_settings_modal_at(
+                                    workspace.clone(),
+                                    paths.clone(),
+                                    tab,
+                                    window,
+                                    cx,
+                                );
+                                assert!(window.has_active_dialog(cx));
+                                window.refresh();
+                                window.draw(cx).clear(cx);
+                                let top = (h - modal_h) / 2.;
+                                let right = (w + modal_w) / 2.;
+                                click(point(px(right - 52.), px(top + 20.)), window, cx);
+                                assert!(window.has_active_dialog(cx), "header inside {tab:?}");
+                                click(point(px(right - 20.), px(top + 20.)), window, cx);
+                                assert!(!window.has_active_dialog(cx), "close {tab:?} at {w}×{h}");
+                            }
                         }
                         for id in [None, Some(host_id.clone())] {
                             workspace
@@ -1411,4 +1414,159 @@ fn vault_hub_batch_grid_command_palette_and_new_modals_work() {
 
             cx.spawn(async |cx| cx.update(|cx| cx.quit())).detach();
         });
+}
+
+#[test]
+fn applying_a_cloud_snapshot_keeps_in_flight_edits_and_refreshes_only_on_reconnect() {
+    use mica_term_gpui::domain::{
+        ResolvedAuthMaterial, SecretPayload, SnippetItem, host_secret_key, sync_vault_key_id,
+    };
+    use mica_term_gpui::storage::store::KEY_SYNC_CONFIG;
+    use mica_term_gpui::sync::{
+        crypto::{MasterSyncKey, SyncSubkeys, seal_snapshot_bundle},
+        engine::{RestoreMode, SnapshotSource},
+        local_store::{LocalSyncMeta, extract_local_sync_state},
+        model::{SCHEMA_VERSION, SyncConfig, SyncSnapshotBundle},
+    };
+    use mica_term_gpui::terminal::SessionKind;
+    use mica_term_gpui::ui::{terminal_view::TerminalPaneEvent, workspace::SyncUiStatus};
+    use std::time::{Duration, Instant};
+
+    let dir =
+        TestDirectory(std::env::temp_dir().join(format!("mica-sync-ui-{}", uuid::Uuid::new_v4())));
+    let paths = AppPaths::from_root(&dir.0).unwrap();
+    let store = WorkspaceStore::open(&paths.db_path).unwrap();
+    let mut snap = store.load_snapshot().unwrap();
+    let host = HostNode::new_host(
+        "original",
+        None,
+        SshHostConfig {
+            host: "127.0.0.1".into(),
+            port: 1,
+            auth: SshAuthConfig::Password,
+            ..Default::default()
+        },
+    );
+    let host_id = host.id.clone();
+    snap.hosts.nodes.push(host);
+    let creds = Arc::new(MemoryCredentialStore::default());
+    let mut secret = SecretPayload::default();
+    secret.password = Some("previous".into());
+    creds
+        .put_payload(&host_secret_key(&host_id), &secret)
+        .unwrap();
+    let vault = "ui-vault";
+    let master = MasterSyncKey::from_hex(&"24".repeat(32)).unwrap();
+    creds
+        .put_raw(&sync_vault_key_id(vault), &master.to_hex())
+        .unwrap();
+    let config = SyncConfig {
+        vault_id: Some(vault.into()),
+        ..Default::default()
+    };
+    store.write_kv_json(KEY_SYNC_CONFIG, &config).unwrap();
+    let mut remote = extract_local_sync_state(
+        &snap.hosts,
+        &snap.keychain,
+        &snap.snippets,
+        &snap.settings,
+        snap.snippets_initialized,
+        creds.as_ref(),
+        &paths,
+        &mut LocalSyncMeta::default(),
+        "other-device",
+        1000,
+    )
+    .unwrap()
+    .payload;
+    let amended = remote.hosts.get_mut(&host_id).unwrap();
+    amended.value.name = "remote name".into();
+    amended.value.secrets.password = Some("synced password".into());
+    let bundle = SyncSnapshotBundle {
+        schema_version: SCHEMA_VERSION,
+        vault_id: vault.into(),
+        commit_id: uuid::Uuid::new_v4().simple().to_string(),
+        revision: 4,
+        parent_commit_ids: vec![],
+        created_at_ms: 1000,
+        device_id: "other-device".into(),
+        device_name: "other device".into(),
+        payload: remote,
+    };
+    // Deliver the authenticated remote bundle through the local history entry point. No socket or
+    // test-only workspace constructor is needed; this goes through the shared async apply path.
+    std::fs::create_dir_all(&paths.sync_backups_dir).unwrap();
+    let file_name = "pre-rollback-1000-remote.mica.enc".to_string();
+    let path = paths.sync_backups_dir.join(&file_name);
+    std::fs::write(
+        &path,
+        seal_snapshot_bundle(&bundle, &SyncSubkeys::derive(&master, vault)).unwrap(),
+    )
+    .unwrap();
+    let source = SnapshotSource::LocalBackup { file_name, path };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    gpui_kit::platform::headless().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
+        gpui_kit::init(cx);
+        cx.set_reduce_motion(true);
+        register_bundled_fonts(cx);
+        let options = WindowOptions { window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(880.), px(560.)), cx))),
+            ..TitleBar::window_options() };
+        let (handle, workspace) = gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| {
+            MicaWorkspace::new(paths, store, snap, creds.clone(), runtime.handle().clone(), window, cx)
+        })).unwrap();
+
+        let (pane, epoch, anchors) = handle.update(cx, |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let ws = workspace.read(cx);
+            let anchors = (ws.left_vault_btn_bounds().unwrap(), ws.left_launcher_btn_bounds().unwrap());
+            workspace.update(cx, |ws, cx| ws.connect_host_in_new_tab(&host_id, window, cx));
+            let pane = workspace.read(cx).tabs[0].active_pane.clone();
+            let epoch = pane.read(cx).session.read(cx).conn_epoch;
+            workspace.update(cx, |ws, cx| {
+                ws.restore_snapshot(source, RestoreMode::FullRollback, window, cx);
+                assert!(matches!(ws.sync_status, SyncUiStatus::Syncing(_)));
+                ws.save_snippet(SnippetItem { id: "typed-in-flight".into(), title: "新片段".into(), group: String::new(),
+                    command: "pwd".into(), auto_enter: false }, cx);
+            });
+            (pane, epoch, anchors)
+        }).unwrap();
+        cx.spawn(async move |cx| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                cx.background_executor().timer(Duration::from_millis(10)).await;
+                if handle.update(cx, |_, _, cx| !matches!(workspace.read(cx).sync_status, SyncUiStatus::Syncing(_))).unwrap() { break; }
+                assert!(Instant::now() < deadline, "timed out applying encrypted history");
+            }
+            let session = handle.update(cx, |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+                let ws = workspace.read(cx);
+                assert_eq!(ws.sync_status, SyncUiStatus::Disabled);
+                assert_eq!(ws.hosts.get(&host_id).unwrap().name, "remote name");
+                assert!(ws.snippets.iter().any(|s| s.id == "typed-in-flight"));
+                assert_eq!((ws.left_vault_btn_bounds().unwrap(), ws.left_launcher_btn_bounds().unwrap()), anchors);
+                let session = pane.read(cx).session.clone();
+                let existing = session.read(cx);
+                assert_eq!(existing.conn_epoch, epoch);
+                assert!(matches!(&existing.kind, SessionKind::Ssh { config, .. } if matches!(&config.auth, ResolvedAuthMaterial::Password(p) if p == "previous")));
+                pane.update(cx, |_, cx| cx.emit(TerminalPaneEvent::ReconnectRequested));
+                session
+            }).unwrap();
+            handle.update(cx, |_, _, cx| {
+                let reconnected = session.read(cx);
+                assert_eq!(reconnected.ssh_host_id(), Some(host_id.as_str()));
+                assert_eq!(reconnected.title, "remote name");
+                assert_eq!(reconnected.conn_epoch, epoch + 1);
+                assert!(matches!(&reconnected.kind, SessionKind::Ssh { config, .. } if matches!(&config.auth, ResolvedAuthMaterial::Password(p) if p == "synced password")));
+            }).unwrap();
+            drop(runtime);
+            cx.update(|cx| cx.quit());
+        }).detach();
+    });
 }

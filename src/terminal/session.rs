@@ -294,6 +294,20 @@ impl TerminalSessionEntity {
         }
     }
 
+    pub fn ssh_host_id(&self) -> Option<&str> {
+        match &self.kind {
+            SessionKind::Ssh { config, .. } => config.host_id.as_deref(),
+            SessionKind::LocalShell => None,
+        }
+    }
+
+    pub fn replace_ssh_config(&mut self, config: ResolvedSshConfig) {
+        if let SessionKind::Ssh { config: previous, .. } = &mut self.kind {
+            self.title.clone_from(&config.name);
+            **previous = config;
+        }
+    }
+
     pub fn reconnect(&mut self, scrollback_lines: usize, cx: &mut Context<Self>) {
         let (rows, cols) = self.engine.dimensions();
         self.engine = AlacrittyTerminalEngine::new(rows, cols, scrollback_lines);

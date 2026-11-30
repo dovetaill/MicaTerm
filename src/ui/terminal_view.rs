@@ -62,6 +62,7 @@ fn header_ink(seed: u32, background: u32) -> gpui_kit::Hsla {
 }
 
 pub enum TerminalPaneEvent {
+    ReconnectRequested,
     Activate,
     SplitRequested(TabSplitAxis),
     ToggleFloatRequested,
@@ -916,8 +917,6 @@ impl TerminalPaneView {
                 let text = reason
                     .clone()
                     .unwrap_or_else(|| "会话已断开".to_string());
-                let session_reconnect = self.session.clone();
-                let scrollback = self.scrollback_lines;
                 Some(
                     div()
                         .absolute()
@@ -954,11 +953,7 @@ impl TerminalPaneView {
                                         .xsmall()
                                         .icon(LucideIcon::RotateCcw)
                                         .label("重新连接")
-                                        .on_click(move |_, _, cx| {
-                                            session_reconnect.update(cx, |s, cx| {
-                                                s.reconnect(scrollback, cx);
-                                            });
-                                        }),
+                                        .on_click(cx.listener(|_, _, _, cx| cx.emit(TerminalPaneEvent::ReconnectRequested))),
                                 ),
                         )
                         .into_any_element(),
@@ -966,8 +961,6 @@ impl TerminalPaneView {
             }
             SessionPhase::Error(err) => {
                 let err_msg = err.clone();
-                let session_retry = self.session.clone();
-                let scrollback = self.scrollback_lines;
                 Some(
                     div()
                         .id("phase-overlay-error")
@@ -1022,11 +1015,7 @@ impl TerminalPaneView {
                                             .small()
                                             .icon(LucideIcon::RotateCcw)
                                             .label("重试连接")
-                                            .on_click(move |_, _, cx| {
-                                                session_retry.update(cx, |s, cx| {
-                                                    s.reconnect(scrollback, cx);
-                                                });
-                                            }),
+                                            .on_click(cx.listener(|_, _, _, cx| cx.emit(TerminalPaneEvent::ReconnectRequested))),
                                     ),
                                 ),
                         )
@@ -1696,12 +1685,10 @@ impl Render for TerminalPaneView {
         let session_ctx_prev_blk = self.session.clone();
         let session_ctx_next_blk = self.session.clone();
         let session_ctx_clear = self.session.clone();
-        let session_ctx_reconnect = self.session.clone();
         let view_ctx = cx.entity();
         let is_split_ctx = multi_pane;
         let is_float_ctx = is_floating;
         let is_max_ctx = is_maximized;
-        let scrollback_ctx = self.scrollback_lines;
         let has_sel = self.session.read(cx).selected_text().is_some();
 
         let hover_cell = self
@@ -1920,7 +1907,7 @@ impl Render for TerminalPaneView {
                 let s_pblk = session_ctx_prev_blk.clone();
                 let s_nblk = session_ctx_next_blk.clone();
                 let s_clear = session_ctx_clear.clone();
-                let s_rec = session_ctx_reconnect.clone();
+                let reconnect = view_ctx.clone();
                 let v_find = view_ctx.clone();
 
                 let menu = menu
@@ -1974,7 +1961,7 @@ impl Render for TerminalPaneView {
                         PopupMenuItem::new("重新连接会话")
                             .icon(LucideIcon::RotateCcw)
                             .on_click(move |_, _, cx| {
-                                s_rec.update(cx, |s, cx| s.reconnect(scrollback_ctx, cx));
+                                reconnect.update(cx, |_, cx| cx.emit(TerminalPaneEvent::ReconnectRequested));
                             }),
                     );
 

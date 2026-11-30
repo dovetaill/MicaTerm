@@ -1,0 +1,1109 @@
+//! One sync round operates on a captured local state. Only the workspace commits its result.
+use std::{collections::BTreeMap, path::PathBuf};
+
+use bytes::Bytes;
+use chrono::{DateTime, Local, Utc};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use super::{
+    backend::{
+        RemoteHeadState, SnapshotLocation, SyncRemoteClient, build_sync_client, fetch_remote_head,
+        fetch_unverified_manifest, fetch_verified_manifest, list_available_snapshots,
+        list_local_snapshots, open_verified_head, publish_merged_snapshot,
+    },
+    crypto::{
+        KdfParams, MasterSyncKey, SyncSubkeys, derive_from_password, open_snapshot_bundle,
+        verify_manifest,
+    },
+    http_client::SyncHttpClient,
+    local_store::{LocalSyncState, atomic_write},
+    merge::{merge_restore_missing_items, merge_vault_payloads},
+    model::*,
+};
+use crate::{
+    domain::{CredentialStore, sync_backend_secret_key, sync_vault_key_id},
+    storage::AppPaths,
+};
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RemoteProbeOutcome {
+    EmptyReady,
+    ExistingVault {
+        vault_id: String,
+        head_revision: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapshotSource {
+    Remote { rel_path: String },
+    LocalBackup { file_name: String, path: PathBuf },
+}
+
+#[derive(Debug, Clone)]
+pub struct SnapshotListItem {
+    pub source: SnapshotSource,
+    pub label: String,
+    pub commit_id: Option<String>,
+    pub revision: Option<u64>,
+    pub created_at_ms: Option<i64>,
+    pub size_bytes: u64,
+    pub can_restore: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreMode {
+    MergeMissing,
+    FullRollback,
+}
+
+pub struct SyncRound<'a> {
+    pub config: &'a SyncConfig,
+    pub credentials: &'a dyn CredentialStore,
+    pub paths: &'a AppPaths,
+    pub local: &'a LocalSyncState,
+    pub last_commit_id: Option<&'a str>,
+    pub http: SyncHttpClient,
+}
+
+pub struct ConfirmedSync {
+    pub bundle: SyncSnapshotBundle,
+    pub keys: SyncSubkeys,
+    pub overwrote_unpushed_local: bool,
+    pub prune_error: Option<SyncError>,
+}
+
+pub enum SyncRoundOutcome {
+    UpToDate { revision: u64 },
+    Confirmed(ConfirmedSync),
+}
+
+pub(crate) fn storage_error(err: impl std::fmt::Display) -> SyncError {
+    SyncError::Storage(err.to_string())
+}
+
+fn vault_id(config: &SyncConfig) -> Result<&str, SyncError> {
+    config
+        .vault_id
+        .as_deref()
+        .ok_or(SyncError::MissingMasterKey)
+}
+
+pub fn cached_backend_secret(
+    credentials: &dyn CredentialStore,
+) -> Result<Option<SyncBackendSecret>, SyncError> {
+    credentials
+        .get_raw(sync_backend_secret_key())
+        .map_err(storage_error)?
+        .map(|raw| serde_json::from_str(&Zeroizing::new(raw)).map_err(storage_error))
+        .transpose()
+}
+
+fn cached_client(
+    config: &SyncConfig,
+    credentials: &dyn CredentialStore,
+    http: SyncHttpClient,
+) -> Result<SyncRemoteClient, SyncError> {
+    let secret = cached_backend_secret(credentials)?
+        .ok_or_else(|| SyncError::AuthFailed("请在同步设置中填写云存储访问密码".into()))?;
+    build_sync_client(config, &secret, http)
+}
+
+fn cached_master(
+    credentials: &dyn CredentialStore,
+    id: &str,
+) -> Result<Option<MasterSyncKey>, SyncError> {
+    credentials
+        .get_raw(&sync_vault_key_id(id))
+        .map_err(storage_error)?
+        .map(|s| MasterSyncKey::from_hex(&Zeroizing::new(s)))
+        .transpose()
+}
+
+fn cache_master(
+    credentials: &dyn CredentialStore,
+    id: &str,
+    master: &MasterSyncKey,
+) -> Result<(), SyncError> {
+    credentials
+        .put_raw(&sync_vault_key_id(id), &Zeroizing::new(master.to_hex()))
+        .map_err(storage_error)
+}
+
+pub fn cached_subkeys(
+    config: &SyncConfig,
+    credentials: &dyn CredentialStore,
+) -> Result<SyncSubkeys, SyncError> {
+    let id = vault_id(config)?;
+    let master = cached_master(credentials, id)?.ok_or(SyncError::MissingMasterKey)?;
+    Ok(SyncSubkeys::derive(&master, id))
+}
+
+async fn password_key(password: &str, kdf: &KdfParams) -> Result<MasterSyncKey, SyncError> {
+    if password.trim().is_empty() {
+        return Err(SyncError::MissingMasterKey);
+    }
+    let password = Zeroizing::new(password.to_owned());
+    let kdf = kdf.clone();
+    tokio::task::spawn_blocking(move || derive_from_password(&password, &kdf))
+        .await
+        .map_err(storage_error)?
+}
+
+pub async fn probe_remote_target(
+    config: &SyncConfig,
+    secret: &SyncBackendSecret,
+    http: SyncHttpClient,
+) -> Result<RemoteProbeOutcome, SyncError> {
+    let client = build_sync_client(config, secret, http)?;
+    client.ensure_ready().await?;
+    Ok(match fetch_unverified_manifest(&client).await? {
+        None => RemoteProbeOutcome::EmptyReady,
+        Some((manifest, _)) => RemoteProbeOutcome::ExistingVault {
+            vault_id: manifest.vault_id,
+            head_revision: manifest.head_revision,
+        },
+    })
+}
+
+impl SyncRound<'_> {
+    async fn base(
+        &self,
+        keys: &SyncSubkeys,
+    ) -> Result<Option<(SyncSnapshotBundle, Bytes)>, SyncError> {
+        let Some(commit) = self.last_commit_id else {
+            return Ok(None);
+        };
+        let raw = match tokio::fs::read(self.paths.sync_dir.join("base_snapshot.mica.enc")).await {
+            Ok(bytes) => Bytes::from(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(storage_error(e)),
+        };
+        let bundle = open_snapshot_bundle(&raw, keys, vault_id(self.config)?, None)?;
+        // The file is installed before the database commit. A crash can leave it one head ahead.
+        Ok((bundle.commit_id == commit).then_some((bundle, raw)))
+    }
+
+    fn merge(
+        &self,
+        base: Option<&SyncSnapshotBundle>,
+        head: &SyncVaultPayload,
+    ) -> super::merge::MergeOutcome {
+        merge_vault_payloads(
+            base.map(|b| &b.payload),
+            &self.local.payload,
+            head,
+            &self.config.scopes,
+            self.last_commit_id.is_none() && self.local.is_clean_install,
+            Utc::now().timestamp_millis(),
+        )
+    }
+
+    async fn confirm_merge(
+        &self,
+        client: &SyncRemoteClient,
+        keys: SyncSubkeys,
+        head: RemoteHeadState,
+        merged: super::merge::MergeOutcome,
+    ) -> Result<ConfirmedSync, SyncError> {
+        let mut conflict = merged.overwrote_unpushed_local;
+        let (bundle, prune_error) = if merged.needs_push {
+            let published = publish_merged_snapshot(
+                client,
+                &keys,
+                self.config,
+                &head.manifest.vault_id,
+                &head.manifest.kdf,
+                Some(&head),
+                merged.remote_next,
+            )
+            .await?;
+            if published.head.head_bundle.revision > head.manifest.head_revision.saturating_add(1) {
+                // A competing writer merged another branch after our initial reconciliation.
+                conflict |= merge_vault_payloads(
+                    Some(&head.head_bundle.payload),
+                    &merged.local_merged,
+                    &published.head.head_bundle.payload,
+                    &self.config.scopes,
+                    false,
+                    Utc::now().timestamp_millis(),
+                )
+                .overwrote_unpushed_local;
+            }
+            (published.head.head_bundle, published.prune_error)
+        } else {
+            (head.head_bundle, None)
+        };
+        Ok(ConfirmedSync {
+            bundle,
+            keys,
+            overwrote_unpushed_local: conflict,
+            prune_error,
+        })
+    }
+}
+
+pub async fn setup_or_pair_vault(
+    round: &SyncRound<'_>,
+    secret: &SyncBackendSecret,
+    password: &str,
+    previous_scopes: &SyncScopeConfig,
+) -> Result<(SyncConfig, ConfirmedSync), SyncError> {
+    let config = round.config;
+    let client = build_sync_client(config, secret, round.http.clone())?;
+    client.ensure_ready().await?;
+    let manifest = fetch_unverified_manifest(&client).await?;
+    let (id, confirmed) = if let Some((manifest, etag)) = manifest {
+        let id = manifest.vault_id.clone();
+        if let Some(expected) = &config.vault_id
+            && expected != &id
+        {
+            return Err(SyncError::VaultMismatch {
+                local_vault_id: expected.clone(),
+                remote_vault_id: id,
+            });
+        }
+        let cached = cached_master(round.credentials, &id)?;
+        let master = if password.is_empty() {
+            cached.as_ref().ok_or(SyncError::MissingMasterKey)?
+        } else {
+            &password_key(password, &manifest.kdf).await?
+        };
+        let keys = SyncSubkeys::derive(master, &id);
+        verify_manifest(&manifest, &keys)?;
+        let head = open_verified_head(&client, &keys, manifest, etag).await?;
+        // When another device rotated the password, our base still uses our previous cached key.
+        let base = if round.last_commit_id == Some(head.head_bundle.commit_id.as_str()) {
+            Some(head.head_bundle.clone())
+        } else if let Some(old) = &cached {
+            round
+                .base(&SyncSubkeys::derive(old, &id))
+                .await?
+                .map(|(b, _)| b)
+        } else {
+            None
+        };
+        let base = base.map(|mut b| {
+            // A scope enabled for the first time has never shared a local base. Its absent
+            // local entries are not deletions of records from the remote-only history.
+            b.payload = super::merge::keep_disabled_scopes(
+                b.payload,
+                &SyncVaultPayload::default(),
+                previous_scopes,
+            );
+            b
+        });
+        let merged = round.merge(base.as_ref(), &head.head_bundle.payload);
+        let result = round.confirm_merge(&client, keys, head, merged).await?;
+        cache_master(round.credentials, &id, master)?;
+        (id, result)
+    } else {
+        let id = Uuid::new_v4().to_string();
+        let kdf = KdfParams::default();
+        let master = password_key(password, &kdf).await?;
+        let keys = SyncSubkeys::derive(&master, &id);
+        let payload = merge_vault_payloads(
+            None,
+            &round.local.payload,
+            &Default::default(),
+            &config.scopes,
+            false,
+            Utc::now().timestamp_millis(),
+        )
+        .remote_next;
+        let published =
+            publish_merged_snapshot(&client, &keys, config, &id, &kdf, None, payload).await?;
+        cache_master(round.credentials, &id, &master)?;
+        (
+            id,
+            ConfirmedSync {
+                bundle: published.head.head_bundle,
+                keys,
+                overwrote_unpushed_local: false,
+                prune_error: published.prune_error,
+            },
+        )
+    };
+    let backend_secret = Zeroizing::new(serde_json::to_string(secret).map_err(storage_error)?);
+    round
+        .credentials
+        .put_raw(sync_backend_secret_key(), &backend_secret)
+        .map_err(storage_error)?;
+    let mut bound = config.clone();
+    bound.enabled = true;
+    bound.vault_id = Some(id);
+    Ok((bound, confirmed))
+}
+
+pub async fn execute_sync_round(round: &SyncRound<'_>) -> Result<SyncRoundOutcome, SyncError> {
+    let config = round.config;
+    let id = vault_id(config)?;
+    let keys = cached_subkeys(config, round.credentials)?;
+    let client = cached_client(config, round.credentials, round.http.clone())?;
+    let (manifest, etag) = fetch_verified_manifest(&client, &keys, Some(id))
+        .await?
+        .ok_or_else(|| SyncError::NotFound("manifest.json".into()))?;
+    let base = round.base(&keys).await;
+    let (head, merged) = match base {
+        Ok(Some((bundle, raw))) if bundle.commit_id == manifest.head_commit_id => {
+            let merged = round.merge(Some(&bundle), &bundle.payload);
+            if !merged.needs_push {
+                return Ok(SyncRoundOutcome::UpToDate {
+                    revision: manifest.head_revision,
+                });
+            }
+            (
+                RemoteHeadState {
+                    manifest,
+                    manifest_etag: etag,
+                    head_bundle: bundle,
+                    raw_head_bytes: raw,
+                },
+                merged,
+            )
+        }
+        other => {
+            let matches_base = round.last_commit_id == Some(manifest.head_commit_id.as_str());
+            let base = match other {
+                Ok(base) => base,
+                Err(err @ SyncError::CorruptedSnapshot(_)) if matches_base => {
+                    tracing::warn!(error = %err, "将从已验签的同一远端提交重建本机基线");
+                    None
+                }
+                Err(err) => return Err(err),
+            };
+            let head = open_verified_head(&client, &keys, manifest, etag).await?;
+            let ancestor = if matches_base {
+                Some(&head.head_bundle)
+            } else {
+                base.as_ref().map(|(b, _)| b)
+            };
+            let merged = round.merge(ancestor, &head.head_bundle.payload);
+            (head, merged)
+        }
+    };
+    Ok(SyncRoundOutcome::Confirmed(
+        round.confirm_merge(&client, keys, head, merged).await?,
+    ))
+}
+
+pub async fn rotate_vault_master_password(
+    round: &SyncRound<'_>,
+    password: &str,
+) -> Result<ConfirmedSync, SyncError> {
+    let config = round.config;
+    let id = vault_id(config)?;
+    let kdf = KdfParams::default();
+    let master = password_key(password, &kdf).await?;
+    let old = cached_subkeys(config, round.credentials)?;
+    let client = cached_client(config, round.credentials, round.http.clone())?;
+    let head = fetch_remote_head(&client, &old, Some(id))
+        .await?
+        .ok_or_else(|| SyncError::NotFound("manifest.json".into()))?;
+    let base = round.base(&old).await?;
+    let merged = round.merge(base.as_ref().map(|(b, _)| b), &head.head_bundle.payload);
+    let keys = SyncSubkeys::derive(&master, id);
+    let published = super::backend::publish_with_kdf(
+        &client,
+        &keys,
+        config,
+        id,
+        &kdf,
+        Some(&head),
+        merged.remote_next,
+    )
+    .await?;
+    cache_master(round.credentials, id, &master)?;
+    atomic_write(
+        &round.paths.sync_dir.join("base_snapshot.mica.enc"),
+        &published.head.raw_head_bytes,
+    )
+    .map_err(storage_error)?;
+    Ok(ConfirmedSync {
+        bundle: published.head.head_bundle,
+        keys,
+        overwrote_unpushed_local: merged.overwrote_unpushed_local,
+        prune_error: published.prune_error,
+    })
+}
+
+pub async fn load_snapshot_bundle_from_source(
+    source: &SnapshotSource,
+    config: &SyncConfig,
+    credentials: &dyn CredentialStore,
+    http: SyncHttpClient,
+) -> Result<SyncSnapshotBundle, SyncError> {
+    let keys = cached_subkeys(config, credentials)?;
+    let client = if matches!(source, SnapshotSource::Remote { .. }) && config.enabled {
+        Some(cached_client(config, credentials, http)?)
+    } else {
+        None
+    };
+    let location = match source {
+        SnapshotSource::Remote { rel_path } => SnapshotLocation::Remote(rel_path.clone()),
+        SnapshotSource::LocalBackup { path, .. } => SnapshotLocation::Local(path.clone()),
+    };
+    location
+        .open(client.as_ref(), &keys, vault_id(config)?)
+        .await
+}
+
+pub async fn load_snapshot_timeline(
+    config: &SyncConfig,
+    credentials: &dyn CredentialStore,
+    paths: &AppPaths,
+    http: SyncHttpClient,
+) -> Result<Vec<SnapshotListItem>, SyncError> {
+    let vault = config.vault_id.as_deref().unwrap_or_default();
+    let keys = match &config.vault_id {
+        Some(id) => cached_master(credentials, id)?.map(|k| SyncSubkeys::derive(&k, id)),
+        None => None,
+    };
+    let client = if config.enabled {
+        Some(cached_client(config, credentials, http)?)
+    } else {
+        None
+    };
+    let files = if let Some(client) = &client {
+        list_available_snapshots(
+            client,
+            &paths.sync_backups_dir,
+            keys.as_ref().ok_or(SyncError::MissingMasterKey)?,
+            vault,
+        )
+        .await?
+        .snapshots
+    } else {
+        list_local_snapshots(&paths.sync_backups_dir).await?
+    };
+    let mut items = Vec::with_capacity(files.len());
+    for file in files {
+        let preview = if let Some(keys) = &keys {
+            match file.location.open(client.as_ref(), keys, vault).await {
+                Ok(b) => Some(b),
+                Err(SyncError::CorruptedSnapshot(_)) => None,
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        };
+        let (name, source) = match file.location {
+            SnapshotLocation::Remote(rel_path) => {
+                (rel_path.clone(), SnapshotSource::Remote { rel_path })
+            }
+            SnapshotLocation::Local(path) => {
+                let file_name = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                (
+                    file_name.clone(),
+                    SnapshotSource::LocalBackup { file_name, path },
+                )
+            }
+        };
+        let label = match &preview {
+            Some(b) => {
+                let time = DateTime::from_timestamp_millis(b.created_at_ms)
+                    .map(|t| {
+                        t.with_timezone(&Local)
+                            .format("%Y-%m-%d %H:%M:%S")
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                let origin = match &source {
+                    SnapshotSource::Remote { .. } => "云端",
+                    SnapshotSource::LocalBackup { file_name, .. } => file_name
+                        .split_once(|c: char| c.is_ascii_digit())
+                        .map_or(file_name.as_str(), |(s, _)| s.trim_end_matches('-')),
+                };
+                let hosts = b
+                    .payload
+                    .hosts
+                    .values()
+                    .filter(|h| matches!(h.value.kind, SyncedNodeKind::Host(_)))
+                    .count();
+                format!(
+                    "{origin} · {time} · {} · r{} · {hosts} 主机 / {} 密钥 / {} 片段",
+                    b.device_name,
+                    b.revision,
+                    b.payload.keychain.len(),
+                    b.payload.snippets.len()
+                )
+            }
+            None => format!("{name} · {} B (旧密钥或无法预览)", file.size),
+        };
+        items.push(SnapshotListItem {
+            source,
+            label,
+            commit_id: preview.as_ref().map(|b| b.commit_id.clone()),
+            revision: preview.as_ref().map(|b| b.revision).or(file.revision),
+            created_at_ms: preview
+                .as_ref()
+                .map(|b| b.created_at_ms)
+                .or(file.created_at_ms),
+            size_bytes: file.size,
+            can_restore: preview.is_some(),
+        });
+    }
+    items.sort_by_key(|i| std::cmp::Reverse((i.created_at_ms, i.revision)));
+    Ok(items)
+}
+
+fn rollback_records<T: Clone + Eq>(
+    current: &mut BTreeMap<String, SyncedRecord<T>>,
+    target: &BTreeMap<String, SyncedRecord<T>>,
+    tombstones: &mut BTreeMap<String, Tombstone>,
+    kind: EntityKind,
+    actor: &str,
+    now: i64,
+) {
+    current.retain(|id, _| {
+        if target.contains_key(id) {
+            return true;
+        }
+        tombstones.insert(
+            kind.key(id),
+            Tombstone {
+                kind,
+                id: id.clone(),
+                deleted_at_ms: now,
+                deleted_by: actor.into(),
+            },
+        );
+        false
+    });
+    for (id, record) in target {
+        tombstones.remove(&kind.key(id));
+        if current.get(id).is_none_or(|r| r.value != record.value) {
+            let mut restored = record.clone();
+            restored.updated_at_ms = now;
+            restored.updated_by = actor.into();
+            current.insert(id.clone(), restored);
+        }
+    }
+}
+
+pub fn restore_payload(
+    current: &SyncVaultPayload,
+    target: &SyncVaultPayload,
+    mode: RestoreMode,
+    config: &SyncConfig,
+    now: i64,
+) -> SyncVaultPayload {
+    let actor = &config.device_id;
+    let scopes = &config.scopes;
+    if mode == RestoreMode::MergeMissing {
+        return merge_restore_missing_items(current, target, scopes, actor, now).0;
+    }
+    let mut p = current.clone();
+    if scopes.hosts {
+        rollback_records(
+            &mut p.hosts,
+            &target.hosts,
+            &mut p.tombstones,
+            EntityKind::Host,
+            actor,
+            now,
+        );
+    }
+    if scopes.keychain {
+        rollback_records(
+            &mut p.keychain,
+            &target.keychain,
+            &mut p.tombstones,
+            EntityKind::Keychain,
+            actor,
+            now,
+        );
+    }
+    if scopes.snippets {
+        rollback_records(
+            &mut p.snippets,
+            &target.snippets,
+            &mut p.tombstones,
+            EntityKind::Snippet,
+            actor,
+            now,
+        );
+    }
+    if scopes.settings_themes {
+        rollback_records(
+            &mut p.custom_themes,
+            &target.custom_themes,
+            &mut p.tombstones,
+            EntityKind::CustomTheme,
+            actor,
+            now,
+        );
+        if p.settings.as_ref().map(|s| &s.value) != target.settings.as_ref().map(|s| &s.value) {
+            p.settings = target.settings.clone().map(|mut s| {
+                s.updated_at_ms = now;
+                s.updated_by = actor.clone();
+                s
+            });
+        }
+    }
+    super::merge::heal_vault_payload(&mut p);
+    p
+}
+
+pub struct PreparedRestore {
+    pub payload: SyncVaultPayload,
+    pub head: Option<SyncSnapshotBundle>,
+    pub keys: SyncSubkeys,
+    pub cloud_error: Option<SyncError>,
+    pub overwrote_unpushed_local: bool,
+}
+
+pub async fn prepare_restore(
+    round: &SyncRound<'_>,
+    source: &SnapshotSource,
+    mode: RestoreMode,
+) -> Result<PreparedRestore, SyncError> {
+    let config = round.config;
+    let target =
+        load_snapshot_bundle_from_source(source, config, round.credentials, round.http.clone())
+            .await?;
+    let keys = cached_subkeys(config, round.credentials)?;
+    let (head, cloud_error) = if config.enabled {
+        let client = cached_client(config, round.credentials, round.http.clone())?;
+        match fetch_remote_head(&client, &keys, config.vault_id.as_deref()).await {
+            Ok(Some(head)) => (Some(head.head_bundle), None),
+            Ok(None) => return Err(SyncError::NotFound("manifest.json".into())),
+            Err(e @ SyncError::Network(_))
+                if matches!(source, SnapshotSource::LocalBackup { .. }) =>
+            {
+                (None, Some(e))
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        (None, None)
+    };
+    let merged;
+    let (current, overwrote_unpushed_local) = if let Some(head) = &head {
+        let base = round.base(&keys).await?;
+        merged = round.merge(base.as_ref().map(|(b, _)| b), &head.payload);
+        (&merged.local_merged, merged.overwrote_unpushed_local)
+    } else {
+        (&round.local.payload, false)
+    };
+    Ok(PreparedRestore {
+        payload: restore_payload(
+            current,
+            &target.payload,
+            mode,
+            config,
+            current.next_edit_time(Utc::now().timestamp_millis()),
+        ),
+        head,
+        keys,
+        overwrote_unpushed_local,
+        cloud_error,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        domain::{HostNode, MemoryCredentialStore, SecretPayload, SshHostConfig, host_secret_key},
+        storage::{WorkspaceSnapshot, WorkspaceStore},
+        sync::{
+            http_client::test_http::Server,
+            local_store::{LocalSyncMeta, apply_merged_payload_to_local, extract_local_sync_state},
+            webdav::tests::{Dav, config, password},
+        },
+    };
+    use std::sync::{Arc, Mutex};
+
+    struct Directory(PathBuf);
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    struct Device {
+        config: SyncConfig,
+        paths: AppPaths,
+        store: WorkspaceStore,
+        credentials: MemoryCredentialStore,
+        meta: LocalSyncMeta,
+        snapshot: WorkspaceSnapshot,
+        _directory: Directory,
+    }
+
+    impl Device {
+        fn new(endpoint: &str, name: &str) -> Self {
+            let dir =
+                Directory(std::env::temp_dir().join(format!("mica-engine-{}", Uuid::new_v4())));
+            let paths = AppPaths::from_root(&dir.0).unwrap();
+            let store = WorkspaceStore::open(&paths.db_path).unwrap();
+            let mut snapshot = store.load_snapshot().unwrap();
+            let mut host = HostNode::new_host(name, None, SshHostConfig::default());
+            host.id = name.into();
+            snapshot.hosts.nodes.push(host);
+            let credentials = MemoryCredentialStore::default();
+            let mut secrets = SecretPayload::default();
+            secrets.password = Some(format!("password-{name}"));
+            credentials
+                .put_payload(&host_secret_key(name), &secrets)
+                .unwrap();
+            Self {
+                config: SyncConfig {
+                    device_name: name.into(),
+                    ..config(endpoint)
+                },
+                paths,
+                store,
+                credentials,
+                meta: LocalSyncMeta::default(),
+                snapshot,
+                _directory: dir,
+            }
+        }
+
+        fn capture(&mut self) -> LocalSyncState {
+            let s = &self.snapshot;
+            extract_local_sync_state(
+                &s.hosts,
+                &s.keychain,
+                &s.snippets,
+                &s.settings,
+                s.snippets_initialized,
+                &self.credentials,
+                &self.paths,
+                &mut self.meta,
+                &self.config.device_id,
+                Utc::now().timestamp_millis(),
+            )
+            .unwrap()
+        }
+
+        fn round<'a>(&'a self, local: &'a LocalSyncState, server: &Server) -> SyncRound<'a> {
+            SyncRound {
+                config: &self.config,
+                credentials: &self.credentials,
+                paths: &self.paths,
+                local,
+                last_commit_id: self.meta.last_commit_id.as_deref(),
+                http: server.http.clone(),
+            }
+        }
+
+        fn apply(
+            &mut self,
+            before: &LocalSyncState,
+            desired: &SyncVaultPayload,
+            keys: &SyncSubkeys,
+            confirmed: Option<&SyncSnapshotBundle>,
+            rollback: bool,
+        ) {
+            let now = Utc::now().timestamp_millis();
+            let merged = merge_vault_payloads(
+                Some(&before.payload),
+                &before.payload,
+                desired,
+                &self.config.scopes,
+                false,
+                now,
+            );
+            self.snapshot = apply_merged_payload_to_local(
+                &self.store,
+                &self.paths,
+                &self.credentials,
+                &self.snapshot,
+                before,
+                &merged,
+                &self.config,
+                &mut self.meta,
+                keys,
+                confirmed,
+                rollback,
+                now,
+            )
+            .unwrap();
+        }
+
+        async fn pair(&mut self, server: &Server, pass: &str) -> Result<(), SyncError> {
+            let before = self.capture();
+            let (config, c) = setup_or_pair_vault(
+                &self.round(&before, server),
+                &password(),
+                pass,
+                &self.config.scopes,
+            )
+            .await?;
+            self.config = config;
+            self.apply(&before, &c.bundle.payload, &c.keys, Some(&c.bundle), false);
+            Ok(())
+        }
+
+        async fn sync(&mut self, server: &Server) -> Result<(), SyncError> {
+            let before = self.capture();
+            if let SyncRoundOutcome::Confirmed(c) =
+                execute_sync_round(&self.round(&before, server)).await?
+            {
+                self.apply(&before, &c.bundle.payload, &c.keys, Some(&c.bundle), false);
+            }
+            Ok(())
+        }
+
+        async fn restore(&mut self, server: &Server, source: &SnapshotSource, mode: RestoreMode) {
+            let before = self.capture();
+            let r = prepare_restore(&self.round(&before, server), source, mode)
+                .await
+                .unwrap();
+            self.apply(
+                &before,
+                &r.payload,
+                &r.keys,
+                r.head.as_ref(),
+                mode == RestoreMode::FullRollback,
+            );
+            self.sync(server).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn enabling_a_previously_excluded_scope_preserves_both_devices() {
+        let dav = Mutex::new(Dav::default());
+        let server = Server::start(false, move |req| {
+            let response = dav.lock().unwrap().respond(req);
+            async move { response }
+        })
+        .await;
+        let mut a = Device::new(&server.endpoint, "A");
+        let mut b = Device::new(&server.endpoint, "B");
+        a.pair(&server, "master").await.unwrap();
+        b.config.scopes.hosts = false;
+        b.pair(&server, "master").await.unwrap();
+        assert!(b.snapshot.hosts.get("A").is_none());
+        let previous_scopes = b.config.scopes.clone();
+        b.config.scopes.hosts = true;
+        let local = b.capture();
+        let invalid = SyncBackendSecret {
+            password_or_secret_key: "bad access password".into(),
+        };
+        let round = b.round(&local, &server);
+        assert!(matches!(
+            setup_or_pair_vault(&round, &invalid, "", &previous_scopes).await,
+            Err(SyncError::AuthFailed(_))
+        ));
+        assert_eq!(
+            cached_backend_secret(&b.credentials)
+                .unwrap()
+                .unwrap()
+                .password_or_secret_key,
+            "pass"
+        );
+        let mut wrong = b.config.clone();
+        wrong.vault_id = Some("another-vault".into());
+        let wrong_round = SyncRound {
+            config: &wrong,
+            ..b.round(&local, &server)
+        };
+        assert!(matches!(
+            setup_or_pair_vault(&wrong_round, &password(), "master", &previous_scopes).await,
+            Err(SyncError::VaultMismatch { .. })
+        ));
+        let (config, confirmed) = setup_or_pair_vault(&round, &password(), "", &previous_scopes)
+            .await
+            .unwrap();
+        b.config = config;
+        b.apply(
+            &local,
+            &confirmed.bundle.payload,
+            &confirmed.keys,
+            Some(&confirmed.bundle),
+            false,
+        );
+        assert!(b.snapshot.hosts.get("A").is_some() && b.snapshot.hosts.get("B").is_some());
+        a.sync(&server).await.unwrap();
+        assert!(a.snapshot.hosts.get("A").is_some() && a.snapshot.hosts.get("B").is_some());
+    }
+
+    #[tokio::test]
+    async fn two_devices_pair_poll_restore_and_rotate() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dav = Arc::new(Mutex::new(Dav {
+            honor_conditions: true,
+            ..Default::default()
+        }));
+        let remote = dav.clone();
+        let lose_manifest_response = Arc::new(AtomicBool::new(false));
+        let lose_response = lose_manifest_response.clone();
+        let server = Server::start(false, move |req| {
+            let committing =
+                req.method() == http::Method::PUT && req.uri().path().ends_with("/manifest.json");
+            let mut response = remote.lock().unwrap().respond(req);
+            if committing && lose_response.swap(false, Ordering::SeqCst) {
+                response =
+                    crate::sync::http_client::test_http::reply(502, "lost upstream response");
+            }
+            async move { response }
+        })
+        .await;
+        let (mut a, mut b) = (
+            Device::new(&server.endpoint, "A"),
+            Device::new(&server.endpoint, "B"),
+        );
+        // Probe accesses the same DAV paths and credentials that will subsequently be saved.
+        assert_eq!(
+            probe_remote_target(&a.config, &password(), server.http.clone())
+                .await
+                .unwrap(),
+            RemoteProbeOutcome::EmptyReady
+        );
+        dav.lock().unwrap().reject_condition = Some((403, "manifest write denied"));
+        assert!(matches!(
+            a.pair(&server, "master").await,
+            Err(SyncError::AuthFailed(_))
+        ));
+        assert!(dav.lock().unwrap().files.is_empty());
+        dav.lock().unwrap().reject_condition = None;
+        a.pair(&server, "master").await.unwrap();
+        assert_eq!(a.meta.last_revision, 1);
+        assert!(matches!(
+            probe_remote_target(&b.config, &password(), server.http.clone())
+                .await
+                .unwrap(),
+            RemoteProbeOutcome::ExistingVault {
+                head_revision: 1,
+                ..
+            }
+        ));
+        let before = a.capture();
+        dav.lock().unwrap().requests.clear();
+        assert!(matches!(
+            execute_sync_round(&a.round(&before, &server))
+                .await
+                .unwrap(),
+            SyncRoundOutcome::UpToDate { revision: 1 }
+        ));
+        {
+            let dav = dav.lock().unwrap();
+            assert_eq!(dav.requests.len(), 1);
+            assert_eq!(dav.requests[0].0, "GET");
+            assert!(dav.requests[0].1.ends_with("/manifest.json"));
+        }
+        assert_eq!(
+            b.pair(&server, "wrong").await.unwrap_err(),
+            SyncError::InvalidMasterPassword
+        );
+        b.pair(&server, "master").await.unwrap();
+        assert_eq!(b.meta.last_revision, 2);
+        assert_eq!(
+            b.capture()
+                .payload
+                .hosts
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["A", "B"]
+        );
+        let history =
+            load_snapshot_timeline(&b.config, &b.credentials, &b.paths, server.http.clone())
+                .await
+                .unwrap();
+        assert!(
+            history
+                .windows(2)
+                .all(|p| p[0].created_at_ms >= p[1].created_at_ms)
+        );
+        assert!(
+            history
+                .iter()
+                .any(|i| i.label.contains("pre-first-sync") && i.can_restore)
+        );
+        let r1 = history.iter().find(|i| i.revision == Some(1)).unwrap();
+        assert!(r1.can_restore && r1.label.contains("1 主机") && r1.label.contains("A · r1"));
+        assert!(r1.commit_id.is_some() && r1.size_bytes > 0);
+        let r2 = &history
+            .iter()
+            .find(|i| i.revision == Some(2))
+            .unwrap()
+            .source;
+        b.snapshot.hosts.remove_cascade("A");
+        b.sync(&server).await.unwrap();
+        assert!(b.meta.tombstones.contains_key("host:A"));
+        b.restore(&server, r2, RestoreMode::MergeMissing).await;
+        assert!(b.snapshot.hosts.get("A").is_some() && b.snapshot.hosts.get("B").is_some());
+        assert!(!b.meta.tombstones.contains_key("host:A"));
+        assert_eq!(
+            b.credentials
+                .get_payload(&host_secret_key("A"))
+                .unwrap()
+                .unwrap()
+                .password
+                .as_deref(),
+            Some("password-A")
+        );
+        a.sync(&server).await.unwrap();
+        assert!(a.snapshot.hosts.get("B").is_some());
+        b.restore(&server, &r1.source, RestoreMode::FullRollback)
+            .await;
+        assert!(b.meta.tombstones.contains_key("host:B"));
+        a.sync(&server).await.unwrap();
+        assert!(a.snapshot.hosts.get("B").is_none());
+        let before = b.capture();
+        let old_revision = b.meta.last_revision;
+        let old_files = dav.lock().unwrap().files.clone();
+        dav.lock().unwrap().reject_condition = Some((412, "manifest changed"));
+        assert!(matches!(
+            rotate_vault_master_password(&b.round(&before, &server), "new master").await,
+            Err(SyncError::PreconditionFailed)
+        ));
+        assert_eq!(dav.lock().unwrap().files, old_files);
+        dav.lock().unwrap().reject_condition = None;
+        lose_manifest_response.store(true, Ordering::SeqCst);
+        let rotated = rotate_vault_master_password(&b.round(&before, &server), "new master")
+            .await
+            .unwrap();
+        assert_eq!(rotated.bundle.revision, old_revision + 1);
+        let cached = cached_subkeys(&b.config, &b.credentials).unwrap();
+        open_snapshot_bundle(
+            &std::fs::read(b.paths.sync_dir.join("base_snapshot.mica.enc")).unwrap(),
+            &cached,
+            b.config.vault_id.as_deref().unwrap(),
+            Some(&rotated.bundle.commit_id),
+        )
+        .unwrap();
+        b.apply(
+            &before,
+            &rotated.bundle.payload,
+            &rotated.keys,
+            Some(&rotated.bundle),
+            false,
+        );
+        assert_eq!(
+            a.sync(&server).await.unwrap_err(),
+            SyncError::InvalidMasterPassword
+        );
+        a.pair(&server, "new master").await.unwrap();
+        let history =
+            load_snapshot_timeline(&b.config, &b.credentials, &b.paths, server.http.clone())
+                .await
+                .unwrap();
+        assert!(
+            history
+                .iter()
+                .any(|i| i.can_restore && i.revision == Some(old_revision + 1))
+        );
+        assert!(history.iter().any(|i| !i.can_restore
+            && i.label.contains("pre-rollback")
+            && i.label.contains("旧密钥或无法预览")));
+        a.credentials
+            .delete(&sync_vault_key_id(vault_id(&a.config).unwrap()))
+            .unwrap();
+        assert_eq!(
+            a.sync(&server).await.unwrap_err(),
+            SyncError::MissingMasterKey
+        );
+    }
+}

@@ -220,6 +220,14 @@ pub struct ShortcutConfig {
 }
 
 impl ShortcutConfig {
+    pub fn overrides_map(&self) -> &BTreeMap<ShortcutAction, Option<ShortcutChord>> {
+        &self.overrides
+    }
+
+    pub fn from_overrides_map(overrides: BTreeMap<ShortcutAction, Option<ShortcutChord>>) -> Self {
+        Self { overrides }
+    }
+
     fn binding(&self, action: ShortcutAction) -> Option<&ShortcutChord> {
         match self.overrides.get(&action) {
             Some(value) => value.as_ref(),

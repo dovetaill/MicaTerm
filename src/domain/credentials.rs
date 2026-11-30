@@ -1,7 +1,8 @@
-//! Secure credential storage: OS keyring primary store with XChaCha20-Poly1305 encrypted file fallback.
+//! Local encrypted credential vault with an OS keyring mirror and legacy keyring migration.
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -29,6 +30,14 @@ pub fn host_secret_key(host_id: &str) -> String {
 
 pub fn keychain_secret_key(keychain_id: &str) -> String {
     format!("keychain/{keychain_id}")
+}
+
+pub fn sync_backend_secret_key() -> &'static str {
+    "sync/backend_credentials"
+}
+
+pub fn sync_vault_key_id(vault_id: &str) -> String {
+    format!("sync/vault_key/{vault_id}")
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
@@ -129,7 +138,8 @@ impl CredentialStore for SystemCredentialStore {
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     fn get_raw(&self, _key: &str) -> Result<Option<String>> {
-        bail!("native OS keyring backend is not enabled on this target")
+        // There is no native store on this target to migrate legacy entries from.
+        Ok(None)
     }
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -179,18 +189,21 @@ impl EncryptedFileCredentialStore {
     }
 
     fn master_key(&self, create_if_missing: bool) -> Result<Option<[u8; KEY_LEN]>> {
-        if let Some(k) = *self.cached_key.lock() {
+        let mut guard = self.cached_key.lock();
+        if let Some(k) = *guard {
             return Ok(Some(k));
         }
         let key_path = self.dir.join(KEY_FILE_NAME);
-        if key_path.exists() {
-            let raw = fs::read(&key_path)?;
-            if raw.len() == KEY_LEN {
-                let mut k = [0u8; KEY_LEN];
-                k.copy_from_slice(&raw);
-                *self.cached_key.lock() = Some(k);
+        match fs::read(&key_path) {
+            Ok(raw) => {
+                let Ok(k) = <[u8; KEY_LEN]>::try_from(raw.as_slice()) else {
+                    bail!("corrupted local vault master key file");
+                };
+                *guard = Some(k);
                 return Ok(Some(k));
             }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
         if !create_if_missing {
             return Ok(None);
@@ -199,9 +212,24 @@ impl EncryptedFileCredentialStore {
             .with_context(|| format!("failed to create secrets dir `{}`", self.dir.display()))?;
         let mut k = [0u8; KEY_LEN];
         OsRng.fill_bytes(&mut k);
-        fs::write(&key_path, k)?;
-        restrict_file_permissions(&key_path);
-        *self.cached_key.lock() = Some(k);
+        let tmp = self
+            .dir
+            .join(format!("{KEY_FILE_NAME}.tmp.{}", uuid::Uuid::new_v4()));
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        let written = file.write_all(&k).and_then(|()| file.sync_all());
+        drop(file);
+        if let Err(err) = written.and_then(|()| fs::rename(&tmp, &key_path)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        *guard = Some(k);
         Ok(Some(k))
     }
 
@@ -334,34 +362,44 @@ impl CredentialStore for FallbackCredentialStore {
         // portable folder moves, OS credential blob size limits (e.g. Win32 2560-byte cap), and
         // targets without a native keyring daemon. Also mirror best-effort to OS keyring; if OS
         // keyring rejects the update, purge any stale entry there so `get_raw` reads the fresh vault.
+        // Serialize writes with legacy read-through so a migration cannot overwrite a new value.
+        let mut cache = self.cache.lock();
         self.fallback.put_raw(key, value)?;
         if self.primary.put_raw(key, value).is_err() {
             let _ = self.primary.delete(key);
         }
-        self.cache.lock().insert(key.to_string(), value.to_string());
+        cache.insert(key.to_string(), value.to_string());
         Ok(())
     }
 
     fn get_raw(&self, key: &str) -> Result<Option<String>> {
-        if let Some(cached) = self.cache.lock().get(key).cloned() {
+        let mut cache = self.cache.lock();
+        if let Some(cached) = cache.get(key).cloned() {
             return Ok(Some(cached));
         }
-        let found = match self.primary.get_raw(key) {
-            Ok(Some(v)) => Some(v),
-            _ => self.fallback.get_raw(key)?,
+        let found = match self.fallback.get_raw(key)? {
+            Some(value) => Some(value),
+            None => {
+                let legacy = self.primary.get_raw(key)?;
+                if let Some(ref val) = legacy {
+                    let _ = self.fallback.put_raw(key, val);
+                }
+                legacy
+            }
         };
         if let Some(ref val) = found {
-            self.cache.lock().insert(key.to_string(), val.clone());
+            cache.insert(key.to_string(), val.clone());
         }
         Ok(found)
     }
 
     fn delete(&self, key: &str) -> Result<()> {
-        if let Some(mut old) = self.cache.lock().remove(key) {
+        let mut cache = self.cache.lock();
+        if let Some(mut old) = cache.remove(key) {
             old.zeroize();
         }
+        self.fallback.delete(key)?;
         let _ = self.primary.delete(key);
-        let _ = self.fallback.delete(key);
         Ok(())
     }
 }
@@ -388,6 +426,98 @@ mod tests {
         fn delete(&self, _key: &str) -> Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn reopened_store_reads_vault_before_stale_keyring_and_migrates_keyring_only_entries() {
+        let dir = std::env::temp_dir().join(format!("mica-cred-priority-{}", uuid::Uuid::new_v4()));
+        let primary = Arc::new(MemoryCredentialStore::default());
+        let key = "host/a";
+        let first = FallbackCredentialStore::new(
+            primary.clone(),
+            Arc::new(EncryptedFileCredentialStore::new(&dir)),
+        );
+        first.put_raw(key, "old").unwrap();
+        drop(first);
+        let long = "new secret ".repeat(300);
+        let vault = Arc::new(EncryptedFileCredentialStore::new(&dir));
+        vault.put_raw(key, &long).unwrap();
+        primary.put_raw("legacy", "keyring only").unwrap();
+        let reopened = FallbackCredentialStore::new(primary.clone(), vault.clone());
+        assert_eq!(reopened.get_raw(key).unwrap(), Some(long));
+        assert_eq!(
+            reopened.get_raw("legacy").unwrap().as_deref(),
+            Some("keyring only")
+        );
+        assert_eq!(
+            vault.get_raw("legacy").unwrap().as_deref(),
+            Some("keyring only")
+        );
+        // The authoritative file failed to delete. The keyring mirror must survive the error.
+        let file = vault.file_path(key);
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert!(reopened.delete(key).is_err());
+        assert_eq!(primary.get_raw(key).unwrap().as_deref(), Some("old"));
+        assert!(reopened.get_raw(key).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn damaged_master_key_is_reported_and_never_replaced() {
+        let dir = std::env::temp_dir().join(format!("mica-cred-damage-{}", uuid::Uuid::new_v4()));
+        EncryptedFileCredentialStore::new(&dir)
+            .put_raw("key", "saved")
+            .unwrap();
+        let path = dir.join(KEY_FILE_NAME);
+        fs::write(&path, b"damaged").unwrap();
+        let reopened = EncryptedFileCredentialStore::new(&dir);
+        assert_eq!(
+            reopened.get_raw("key").unwrap_err().to_string(),
+            "corrupted local vault master key file"
+        );
+        assert_eq!(
+            reopened.put_raw("key", "update").unwrap_err().to_string(),
+            "corrupted local vault master key file"
+        );
+        assert_eq!(fs::read(path).unwrap(), b"damaged");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_first_writes_share_the_persisted_master_key() {
+        let dir = std::env::temp_dir().join(format!("mica-cred-race-{}", uuid::Uuid::new_v4()));
+        let vault = EncryptedFileCredentialStore::new(&dir);
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|threads| {
+            for i in 0..8 {
+                let (vault, start) = (&vault, &start);
+                threads.spawn(move || {
+                    start.wait();
+                    vault.put_raw(&i.to_string(), "value").unwrap();
+                });
+            }
+        });
+        let reopened = EncryptedFileCredentialStore::new(&dir);
+        for i in 0..8 {
+            assert_eq!(
+                reopened.get_raw(&i.to_string()).unwrap().as_deref(),
+                Some("value")
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(dir.join(KEY_FILE_NAME))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

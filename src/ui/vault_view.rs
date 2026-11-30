@@ -33,7 +33,7 @@ use crate::ui::selection::{ListSelection, MarqueeModifierMode};
 use crate::ui::theme::{
     macos_env_badge_colors, macos_inset_group, macos_segmented_track, macos_squircle_badge,
 };
-use crate::ui::workspace::MicaWorkspace;
+use crate::ui::workspace::{MicaWorkspace, SyncUiStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VaultSection {
@@ -2207,6 +2207,54 @@ impl RenderOnce for VaultView {
         };
 
         let ws_local = self.workspace.clone();
+        let ws_sync = self.workspace.clone();
+        let ws_menu = self.workspace.clone();
+        let status = &self.workspace.read(cx).sync_status;
+        let (icon, caption) = status.caption();
+        let quick_sync = matches!(
+            status,
+            SyncUiStatus::Idle { .. } | SyncUiStatus::PendingPush
+        );
+        let sync_button = Button::new("vault-sync-status-btn")
+            .ghost()
+            .xsmall()
+            .compact()
+            .rounded_full()
+            .icon(icon)
+            .label(caption)
+            .on_click(move |_, window, cx| {
+                ws_sync.update(cx, |ws, cx| {
+                    if quick_sync {
+                        ws.trigger_sync(true, Some(window), cx);
+                    } else {
+                        ws.open_sync_settings(window, cx);
+                    }
+                });
+            });
+        let button = div().id("vault-sync-menu").child(sync_button);
+        let sync_status = if quick_sync {
+            button
+                .context_menu(move |menu, window, _| {
+                    menu.item(
+                        PopupMenuItem::new("立即同步")
+                            .icon(LucideIcon::RefreshCw)
+                            .on_click(window.listener_for(&ws_menu, |ws, _, window, cx| {
+                                ws.trigger_sync(true, Some(window), cx)
+                            })),
+                    )
+                    .item(
+                        PopupMenuItem::new("云同步与历史快照设置…")
+                            .icon(LucideIcon::ShieldCheck)
+                            .on_click(window.listener_for(&ws_menu, |ws, _, window, cx| {
+                                ws.open_sync_settings(window, cx)
+                            })),
+                    )
+                })
+                .into_any_element()
+        } else {
+            button.into_any_element()
+        };
+
         let section_actions = match self.section {
             VaultSection::Hosts => {
                 let ws_grid = self.workspace.clone();
@@ -2586,6 +2634,7 @@ impl RenderOnce for VaultView {
                             .items_center()
                             .gap_1()
                             .child(section_actions)
+                            .child(sync_status)
                             .child(
                                 Button::new("vault-open-local-btn")
                                     .ghost()
