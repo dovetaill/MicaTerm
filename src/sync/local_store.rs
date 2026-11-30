@@ -341,7 +341,7 @@ pub fn apply_merged_payload_to_local(
     confirmed_base: Option<&SyncSnapshotBundle>,
     full_rollback: bool,
     now_ms: i64,
-) -> Result<WorkspaceSnapshot> {
+) -> Result<(WorkspaceSnapshot, Option<anyhow::Error>)> {
     let old = &before.payload;
     let merged = &outcome.local_merged;
     let vault_id = meta
@@ -529,9 +529,10 @@ pub fn apply_merged_payload_to_local(
     }))?;
     *meta = next;
 
-    remove_obsolete_assets(old, merged, credentials, &paths.themes_dir)
-        .context("workspace committed, removing obsolete local credentials or themes failed")?;
-    Ok(snapshot)
+    let cleanup_err = remove_obsolete_assets(old, merged, credentials, &paths.themes_dir)
+        .context("工作区数据已提交，但清理已移除的本地凭据或旧主题文件失败")
+        .err();
+    Ok((snapshot, cleanup_err))
 }
 
 fn remove_obsolete_assets(
@@ -844,7 +845,7 @@ mod tests {
             first.is_clean_install,
             11,
         );
-        let ws = apply_merged_payload_to_local(
+        let (ws, cleanup_err) = apply_merged_payload_to_local(
             &store,
             paths,
             &credentials,
@@ -859,6 +860,7 @@ mod tests {
             11,
         )
         .unwrap();
+        assert!(cleanup_err.is_none());
         assert_eq!(
             backup(paths, &keys, "pre-first-sync").payload,
             first.payload
@@ -906,7 +908,7 @@ mod tests {
             31,
         );
         assert!(merged.overwrote_unpushed_local && !merged.needs_push);
-        apply_merged_payload_to_local(
+        let (_, cleanup_err) = apply_merged_payload_to_local(
             &store,
             paths,
             &credentials,
@@ -921,6 +923,7 @@ mod tests {
             31,
         )
         .unwrap();
+        assert!(cleanup_err.is_none());
         drop(store);
         drop(credentials);
         let persisted = fs::read(&paths.db_path).unwrap();
@@ -1056,7 +1059,7 @@ mod tests {
         );
         assert!(meta.last_commit_id.is_none());
         fs::remove_file(&paths.sync_backups_dir).unwrap();
-        apply_merged_payload_to_local(
+        let (_, cleanup_err) = apply_merged_payload_to_local(
             &store,
             paths,
             &credentials,
@@ -1071,6 +1074,7 @@ mod tests {
             3,
         )
         .unwrap();
+        assert!(cleanup_err.is_none());
         assert_eq!(backup(paths, &keys, "pre-rollback").payload, local.payload);
         assert!(credentials.get_raw(&key).unwrap().is_none());
         let restored = store.load_snapshot().unwrap();
@@ -1100,6 +1104,7 @@ mod tests {
         let local = extract(&ws, &credentials, paths, &mut meta, 1).unwrap();
         let mut next = local.payload.clone();
         next.custom_themes.clear();
+        next.snippets.clear();
         let head = bundle("confirmed", 2, next);
         let outcome = merge_vault_payloads(
             Some(&local.payload),
@@ -1127,12 +1132,15 @@ mod tests {
                 2,
             )
         };
+        let (committed, cleanup_err) = apply(&mut meta).unwrap();
         assert!(
-            apply(&mut meta)
-                .unwrap_err()
+            cleanup_err
+                .unwrap()
                 .to_string()
-                .contains("workspace committed")
+                .contains("工作区数据已提交")
         );
+        assert!(!ws.snippets.is_empty() && committed.snippets.is_empty());
+        assert_eq!(store.load_snapshot().unwrap().snippets, committed.snippets);
         assert_eq!(
             store.read_kv_json::<LocalSyncMeta>(KEY_SYNC_META).unwrap(),
             Some(meta.clone())
@@ -1140,7 +1148,7 @@ mod tests {
         assert_eq!(meta.last_commit_id.as_deref(), Some("confirmed"));
         fs::remove_dir(&name).unwrap();
         fs::write(&name, "old").unwrap();
-        apply(&mut meta).unwrap();
+        assert!(apply(&mut meta).unwrap().1.is_none());
         assert!(!name.exists());
     }
 

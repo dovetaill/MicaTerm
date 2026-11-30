@@ -2,9 +2,11 @@
 //! Destructive Confirmations, and Settings.
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
 
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonCustomVariant, ButtonVariants as _},
@@ -21,10 +23,10 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, ElementId, Entity, FocusHandle,
-    Focusable as _, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, TextAlign, TextRun, Window, canvas, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Bounds, ClipboardItem, Context, ElementId, Entity, FocusHandle,
+    Focusable as _, FontWeight, Global, InteractiveElement as _, IntoElement, KeyDownEvent,
+    ParentElement as _, PathPromptOptions, Pixels, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, TextAlign, TextRun, Window, WindowId, canvas, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::domain::{
@@ -44,10 +46,11 @@ use crate::terminal::{TerminalPalette, colors::rgb_to_hsla};
 use crate::ui::fonts::{TerminalFont, font_choices, installed_font_names};
 use crate::ui::theme::{macos_hex, macos_inset_group, macos_segmented_track};
 use crate::ui::theme_catalog::{ThemeCategory, ThemeRegistry, ThemeSpec};
-use crate::ui::workspace::{MicaWorkspace, SyncUiStatus};
+use crate::ui::workspace::{MicaWorkspace, SyncTimelineState, SyncUiStatus};
 use crate::sync::{
     engine::{self, RemoteProbeOutcome, RestoreMode},
-    model::{SyncBackendSecret, SyncConfig, SyncProviderKind},
+    http_client::is_same_sync_target,
+    model::{SyncBackendSecret, SyncConfig, SyncError, SyncProviderKind, SyncScopeConfig},
 };
 use zeroize::Zeroizing;
 
@@ -98,6 +101,51 @@ fn choice_button(id: impl Into<ElementId>, selected: bool, cx: &App) -> Button {
         .when(selected, |button| button.border_color(cx.theme().primary))
 }
 
+type BoundsSlot = Rc<Cell<Option<Bounds<Pixels>>>>;
+type WeakBoundsSlot = Weak<Cell<Option<Bounds<Pixels>>>>;
+
+fn bounds_frame(slot: &BoundsSlot) -> gpui_kit::Div {
+    let slot = slot.clone();
+    div().relative().on_prepaint(move |bounds, _, _| slot.set(Some(bounds)))
+}
+
+// Navigation exists before the lazy sync view, and child dialogs have their own lifetimes.
+// Only the open dialogs own these slots.
+#[derive(Default)]
+struct DialogButtonSlots(HashMap<(WindowId, ElementId), WeakBoundsSlot>);
+
+impl Global for DialogButtonSlots {}
+
+fn dialog_button_slots<const N: usize>(
+    ids: [ElementId; N],
+    window: &Window,
+    cx: &mut App,
+) -> [BoundsSlot; N] {
+    let slots = &mut cx.default_global::<DialogButtonSlots>().0;
+    slots.retain(|_, slot| slot.strong_count() != 0);
+    ids.map(|id| {
+        let slot = BoundsSlot::default();
+        slots.insert(
+            (window.window_handle().window_id(), id),
+            Rc::downgrade(&slot),
+        );
+        slot
+    })
+}
+
+#[doc(hidden)]
+pub fn dialog_button_bounds(
+    id: impl Into<ElementId>,
+    window: &Window,
+    cx: &App,
+) -> Option<Bounds<Pixels>> {
+    cx.try_global::<DialogButtonSlots>()?
+        .0
+        .get(&(window.window_handle().window_id(), id.into()))?
+        .upgrade()?
+        .get()
+}
+
 fn form_segments<T: Copy + Eq + 'static>(
     selection: &Rc<Cell<T>>,
     options: impl IntoIterator<Item = (&'static str, T, &'static str)>,
@@ -139,10 +187,16 @@ pub fn open_confirm_dialog(
     let message = message.into();
     let confirm_label = confirm_label.into();
     let confirm_cb = Rc::new(on_confirm);
+    let [cancel_bounds, ok_bounds] = dialog_button_slots(
+        ["confirm-dialog-cancel".into(), "confirm-dialog-ok".into()],
+        window,
+        cx,
+    );
 
     window.open_dialog(cx, move |dialog, _, cx| {
         let cb = confirm_cb.clone();
         modal_shell(dialog, cx)
+            .on_ok(|_, _, _| false)
             .title(title.clone())
             .w(px(420.0))
             .child(
@@ -154,12 +208,12 @@ pub fn open_confirm_dialog(
             )
             .footer(
                 modal_footer(cx)
-                    .child(
+                    .child(bounds_frame(&cancel_bounds).child(
                         footer_button("confirm-dialog-cancel")
                             .label("取消")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
+                    ))
+                    .child(bounds_frame(&ok_bounds).child(
                         footer_button("confirm-dialog-ok")
                             .danger()
                             .label(confirm_label.clone())
@@ -167,7 +221,7 @@ pub fn open_confirm_dialog(
                                 window.close_dialog(cx);
                                 cb(window, cx);
                             }),
-                    ),
+                    )),
             )
     });
 }
@@ -3621,8 +3675,28 @@ fn render_theme_preview_card(
         .into_any_element()
 }
 
-struct SyncSettingsForm {
-    draft: RefCell<SyncConfig>,
+struct SavedProviderSecret {
+    provider: SyncProviderKind,
+    endpoint: String,
+    user: String,
+    secret: Zeroizing<String>,
+}
+
+impl SavedProviderSecret {
+    fn load(ws: &MicaWorkspace) -> Result<Option<Self>, SyncError> {
+        let config = &ws.sync_config;
+        let cached = engine::cached_backend_secret(ws.credentials.as_ref())?;
+        Ok(cached.map(|mut value| Self {
+            provider: config.provider,
+            endpoint: config.endpoint.clone(),
+            user: config.username_or_access_key.clone(),
+            secret: Zeroizing::new(std::mem::take(&mut value.password_or_secret_key)),
+        }))
+    }
+}
+
+pub struct SyncSettingsView {
+    workspace: Entity<MicaWorkspace>,
     device: Entity<InputState>,
     endpoint: Entity<InputState>,
     prefix: Entity<InputState>,
@@ -3631,15 +3705,30 @@ struct SyncSettingsForm {
     user: Entity<InputState>,
     secret: Entity<InputState>,
     password: Entity<InputState>,
-    testing: Cell<bool>,
-    probe_result: RefCell<Option<Result<String, String>>>,
+    draft_provider: SyncProviderKind,
+    draft_path_style: bool,
+    draft_scopes: SyncScopeConfig,
+    saved_secret: Option<SavedProviderSecret>,
+    submitted_password: Option<Zeroizing<String>>,
+    observed_clear_seq: u64,
+    probe_seq: u64,
+    probing: bool,
+    probe_feedback: Option<Result<String, String>>,
+    last_error_from_save: bool,
+    button_bounds: HashMap<ElementId, BoundsSlot>,
 }
 
-impl SyncSettingsForm {
-    fn new(workspace: &Entity<MicaWorkspace>, window: &mut Window, cx: &mut App) -> Self {
+impl SyncSettingsView {
+    fn new(workspace: Entity<MicaWorkspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let ws = workspace.read(cx);
         let config = ws.sync_config.clone();
-        let cached = engine::cached_backend_secret(ws.credentials.as_ref());
+        let observed_clear_seq = ws.sync_password_clear_seq;
+        let load_timeline = ws.sync_timeline_state == SyncTimelineState::Uninitialized
+            && (config.enabled || ws.paths.sync_backups_dir.exists());
+        let (saved_secret, probe_feedback) = match SavedProviderSecret::load(ws) {
+            Ok(saved) => (saved, None),
+            Err(err) => (None, Some(Err(err.to_string()))),
+        };
         let mut input = |value: &str, placeholder: &'static str, masked: bool| {
             cx.new(|cx| {
                 let mut state = InputState::new(window, cx)
@@ -3649,7 +3738,7 @@ impl SyncSettingsForm {
                 state
             })
         };
-        let form = Self {
+        let view = Self {
             device: input(&config.device_name, "本机设备名", false),
             endpoint: input(&config.endpoint, "https://…", false),
             prefix: input(&config.remote_prefix, "MicaTerm", false),
@@ -3657,57 +3746,146 @@ impl SyncSettingsForm {
             bucket: input(&config.bucket, "Bucket 名称", false),
             user: input(&config.username_or_access_key, "", false),
             secret: input(
-                cached
-                    .as_ref()
-                    .ok()
-                    .and_then(|s| s.as_ref())
-                    .map_or("", |s| &s.password_or_secret_key),
+                saved_secret.as_ref().map_or("", |s| s.secret.as_str()),
                 "",
                 true,
             ),
-            password: input("", "已解锁的设备可留空", true),
-            draft: RefCell::new(config),
-            testing: Cell::new(false),
-            probe_result: RefCell::new(cached.err().map(|e| Err(e.to_string()))),
+            password: input("", "", true),
+            workspace,
+            draft_provider: config.provider,
+            draft_path_style: config.path_style,
+            draft_scopes: config.scopes,
+            saved_secret,
+            submitted_password: None,
+            observed_clear_seq,
+            probe_seq: 0,
+            probing: false,
+            probe_feedback,
+            last_error_from_save: false,
+            button_bounds: HashMap::new(),
         };
-        if workspace.read(cx).sync_timeline.is_empty()
-            && (workspace.read(cx).sync_config.enabled
-                || workspace.read(cx).paths.sync_backups_dir.exists())
-        {
-            workspace.update(cx, |ws, cx| ws.refresh_sync_timeline(window, cx));
+        view.sync_password_placeholder(window, cx);
+        for field in [
+            &view.endpoint,
+            &view.prefix,
+            &view.region,
+            &view.bucket,
+            &view.user,
+            &view.secret,
+        ] {
+            cx.subscribe_in(field, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.invalidate_probe();
+                    this.sync_password_placeholder(window, cx);
+                    cx.notify();
+                }
+            })
+            .detach();
         }
-        form
+        cx.observe_in(&view.workspace, window, |this, workspace, window, cx| {
+            let ws = workspace.read(cx);
+            if ws.sync_password_clear_seq != this.observed_clear_seq {
+                this.observed_clear_seq = ws.sync_password_clear_seq;
+                this.invalidate_probe();
+                this.draft_scopes = ws.sync_config.scopes.clone();
+                this.saved_secret = match SavedProviderSecret::load(ws) {
+                    Ok(saved) => saved,
+                    Err(err) => {
+                        this.probe_feedback = Some(Err(err.to_string()));
+                        None
+                    }
+                };
+                if let Some(submitted) = this.submitted_password.take()
+                    && this.password.read(cx).value().as_ref() == submitted.as_str()
+                {
+                    this.password
+                        .update(cx, |s, cx| s.set_value("", window, cx));
+                }
+            }
+            this.sync_password_placeholder(window, cx);
+            cx.notify();
+        })
+        .detach();
+        if load_timeline {
+            view.workspace
+                .update(cx, |ws, cx| ws.refresh_sync_timeline(window, cx));
+        }
+        view
+    }
+
+    #[doc(hidden)]
+    pub fn input(&self, name: &str) -> Option<&Entity<InputState>> {
+        Some(match name {
+            "device" => &self.device,
+            "endpoint" => &self.endpoint,
+            "prefix" => &self.prefix,
+            "region" => &self.region,
+            "bucket" => &self.bucket,
+            "user" => &self.user,
+            "secret" => &self.secret,
+            "password" => &self.password,
+            _ => return None,
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn draft_provider(&self) -> SyncProviderKind {
+        self.draft_provider
+    }
+
+    #[doc(hidden)]
+    pub fn draft_path_style(&self) -> bool {
+        self.draft_path_style
+    }
+
+    #[doc(hidden)]
+    pub fn draft_scopes(&self) -> &SyncScopeConfig {
+        &self.draft_scopes
+    }
+
+    #[doc(hidden)]
+    pub fn probing(&self) -> bool {
+        self.probing
+    }
+
+    #[doc(hidden)]
+    pub fn probe_feedback(&self) -> Option<&Result<String, String>> {
+        self.probe_feedback.as_ref()
+    }
+
+    #[doc(hidden)]
+    pub fn last_error_from_save(&self) -> bool {
+        self.last_error_from_save
+    }
+
+    #[doc(hidden)]
+    pub fn button_bounds(&self, id: impl Into<ElementId>) -> Option<Bounds<Pixels>> {
+        self.button_bounds.get(&id.into())?.get()
     }
 
     fn values(&self, ws: &MicaWorkspace, cx: &App) -> (SyncConfig, SyncBackendSecret) {
-        let draft = self.draft.borrow().clone();
-        let endpoint: String = self.endpoint.read(cx).value().trim().into();
-        let remote_prefix: String = self.prefix.read(cx).value().trim().into();
-        let region: String = self.region.read(cx).value().trim().into();
-        let bucket: String = self.bucket.read(cx).value().trim().into();
-        let same_target = draft.provider == ws.sync_config.provider
-            && endpoint == ws.sync_config.endpoint
-            && remote_prefix == ws.sync_config.remote_prefix
-            && region == ws.sync_config.region
-            && bucket == ws.sync_config.bucket;
-        let raw_device = self.device.read(cx).value().trim().to_string();
-        let device_name = if raw_device.is_empty() {
-            ws.sync_config.device_name.clone()
-        } else {
-            raw_device
-        };
-        let config = SyncConfig {
-            vault_id: same_target
-                .then(|| ws.sync_config.vault_id.clone())
-                .flatten(),
-            device_name,
-            endpoint,
-            remote_prefix,
-            region,
-            bucket,
+        let device = self.device.read(cx).value();
+        let mut config = SyncConfig {
+            vault_id: None,
+            provider: self.draft_provider,
+            path_style: self.draft_path_style,
+            scopes: self.draft_scopes.clone(),
+            auto_sync: ws.sync_config.auto_sync,
+            device_name: if device.trim().is_empty() {
+                ws.sync_config.device_name.clone()
+            } else {
+                device.trim().into()
+            },
+            endpoint: self.endpoint.read(cx).value().trim().into(),
+            remote_prefix: self.prefix.read(cx).value().trim().into(),
+            region: self.region.read(cx).value().trim().into(),
+            bucket: self.bucket.read(cx).value().trim().into(),
             username_or_access_key: self.user.read(cx).value().trim().into(),
-            ..draft
+            ..ws.sync_config.clone()
         };
+        if is_same_sync_target(&ws.sync_config, &config) {
+            config.vault_id.clone_from(&ws.sync_config.vault_id);
+        }
         (
             config,
             SyncBackendSecret {
@@ -3716,56 +3894,127 @@ impl SyncSettingsForm {
         )
     }
 
-    fn test_connection(self: &Rc<Self>, ws: &MicaWorkspace, window: &mut Window, cx: &mut App) {
+    fn desired_password_placeholder(&self, ws: &MicaWorkspace, cx: &App) -> &'static str {
+        let (draft, _) = self.values(ws, cx);
+        if draft.vault_id.is_none() {
+            "首次开启或接入已有金库必填"
+        } else if !engine::has_cached_master_key(&ws.sync_config, ws.credentials.as_ref())
+            || matches!(ws.sync_status, SyncUiStatus::Locked)
+        {
+            "请输入当前同步主密码以解锁"
+        } else {
+            "本机已解锁，不换绑金库可留空"
+        }
+    }
+
+    fn sync_password_placeholder(&self, window: &mut Window, cx: &mut App) {
+        let desired = self.desired_password_placeholder(self.workspace.read(cx), cx);
+        if self.password.read(cx).presentation().placeholder().as_str() != desired {
+            self.password
+                .update(cx, |s, cx| s.set_placeholder(desired, window, cx));
+        }
+    }
+
+    fn invalidate_probe(&mut self) {
+        self.probe_seq = self.probe_seq.wrapping_add(1);
+        self.probing = false;
+        self.probe_feedback = None;
+    }
+
+    fn select_provider(
+        &mut self,
+        kind: SyncProviderKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.draft_provider == kind {
+            return;
+        }
+        self.draft_provider = kind;
+        self.invalidate_probe();
+        let saved = self.workspace.read(cx).sync_config.clone();
+        let (endpoint, user, secret) = if kind == saved.provider {
+            self.draft_path_style = saved.path_style;
+            let secret = self
+                .saved_secret
+                .as_ref()
+                .filter(|s| {
+                    s.provider == saved.provider
+                        && s.endpoint == saved.endpoint
+                        && s.user == saved.username_or_access_key
+                })
+                .map_or("", |s| s.secret.as_str());
+            for (field, value) in [
+                (&self.prefix, saved.remote_prefix),
+                (&self.region, saved.region),
+                (&self.bucket, saved.bucket),
+            ] {
+                field.update(cx, |s, cx| s.set_value(value, window, cx));
+            }
+            (saved.endpoint, saved.username_or_access_key, secret)
+        } else {
+            self.draft_path_style = kind.default_path_style();
+            (kind.default_endpoint().to_owned(), String::new(), "")
+        };
+        self.endpoint
+            .update(cx, |s, cx| s.set_value(endpoint, window, cx));
+        self.user.update(cx, |s, cx| s.set_value(user, window, cx));
+        self.secret
+            .update(cx, |s, cx| s.set_value(secret.to_owned(), window, cx));
+        self.sync_password_placeholder(window, cx);
+        cx.notify();
+    }
+
+    fn test_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.probe_seq = self.probe_seq.wrapping_add(1);
+        let seq = self.probe_seq;
+        self.probing = true;
+        self.probe_feedback = None;
+        cx.notify();
+
+        let ws = self.workspace.read(cx);
         let (config, secret) = self.values(ws, cx);
-        self.testing.set(true);
-        self.probe_result.replace(None);
         let http = ws.sync_http.clone();
         let job = ws
             .tokio_handle()
             .spawn(async move { engine::probe_remote_target(&config, &secret, http).await });
-        let form = self.clone();
-        window
-            .spawn(cx, async move |cx| {
-                let result = job
-                    .await
-                    .map_err(engine::storage_error)
-                    .and_then(|r| r)
-                    .map(|r| match r {
-                        RemoteProbeOutcome::EmptyReady => {
-                            "连接成功，远端目录为空。保存后将创建加密金库。".into()
-                        }
-                        RemoteProbeOutcome::ExistingVault {
-                            vault_id,
-                            head_revision,
-                        } => format!(
-                            "连接成功，检测到已有金库 {} · r{head_revision}",
-                            vault_id.chars().take(8).collect::<String>()
-                        ),
-                    })
-                    .map_err(|e| e.to_string());
-                let _ = cx.update(|window, cx| {
-                    window.push_notification(
-                        match &result {
-                            Ok(message) => Notification::success(message.clone()),
-                            Err(message) => Notification::error(message.clone()),
-                        },
-                        cx,
-                    );
-                    form.probe_result.replace(Some(result));
-                    form.testing.set(false);
-                    window.refresh();
-                });
-            })
-            .detach();
-        window.refresh();
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = job
+                .await
+                .map_err(engine::storage_error)
+                .and_then(|r| r)
+                .map(|outcome| match outcome {
+                    RemoteProbeOutcome::EmptyReady => {
+                        "连接成功，远端目录为空。保存后将创建加密金库。".into()
+                    }
+                    RemoteProbeOutcome::ExistingVault {
+                        vault_id,
+                        head_revision,
+                    } => format!(
+                        "连接成功，检测到已有金库 {} · r{head_revision}",
+                        vault_id.chars().take(8).collect::<String>()
+                    ),
+                })
+                .map_err(|err| err.to_string());
+            let _ = weak.update_in(cx, |this, window, cx| {
+                if this.probe_seq != seq {
+                    return;
+                }
+                this.probing = false;
+                this.probe_feedback = Some(result);
+                window.refresh();
+                cx.notify();
+            });
+        })
+        .detach();
     }
+}
 
-    fn render(self: &Rc<Self>, workspace: &Entity<MicaWorkspace>, cx: &App) -> gpui_kit::Div {
+impl Render for SyncSettingsView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         use SyncProviderKind::*;
-        let ws = workspace.read(cx);
-        let draft = self.draft.borrow();
-        let provider = draft.provider;
+        let ws = self.workspace.read(cx);
+        let provider = self.draft_provider;
         let busy = matches!(ws.sync_status, SyncUiStatus::Syncing(_));
         let enabled = ws.sync_config.enabled;
         let bound = ws.sync_config.vault_id.as_deref();
@@ -3774,7 +4023,10 @@ impl SyncSettingsForm {
             SyncUiStatus::Disabled => "此设备尚未开启同步".into(),
             SyncUiStatus::Locked => "同步已锁定，请填写当前主密码并保存以解锁".into(),
             SyncUiStatus::Syncing(action) => format!("{action}进行中…"),
-            SyncUiStatus::Error(msg) => msg.clone(),
+            SyncUiStatus::Error(msg) if ws.last_sync_action_error.as_ref() != Some(msg) => {
+                msg.clone()
+            }
+            SyncUiStatus::Error(_) => "同步需要处理".into(),
             SyncUiStatus::PendingPush => "有本地修改待同步".into(),
             SyncUiStatus::Idle {
                 revision,
@@ -3812,10 +4064,13 @@ impl SyncSettingsForm {
                 .child(s.to_owned())
         };
 
-        let now_ws = workspace.clone();
-        let history_ws = workspace.clone();
-        let rotate_ws = workspace.clone();
-        let disable_ws = workspace.clone();
+        // The switch and button components put their labels inside the hit target.
+        // Measure the outer control, including its padding.
+        for slot in self.button_bounds.values() {
+            slot.set(None);
+        }
+        let mut frame = |id: ElementId| bounds_frame(self.button_bounds.entry(id).or_default());
+
         let status = card("同步状态与快捷操作")
             .child(
                 h_flex()
@@ -3828,50 +4083,95 @@ impl SyncSettingsForm {
                         hint(&format!("金库 {}", id.chars().take(8).collect::<String>()))
                     })),
             )
-            .child(field_block("本机设备名", Input::new(&self.device), cx))
             .child(
                 row()
                     .child(
-                        small_button("sync-now")
-                            .label("立即同步")
-                            .disabled(!enabled)
-                            .on_click(move |_, window, cx| {
-                                now_ws.update(cx, |ws, cx| ws.trigger_sync(true, Some(window), cx))
-                            }),
+                        frame("sync-now".into()).child(
+                            small_button("sync-now")
+                                .label("立即同步")
+                                .disabled(!enabled || busy)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.last_error_from_save = false;
+                                    this.workspace.update(cx, |ws, cx| {
+                                        ws.trigger_sync(true, Some(window), cx)
+                                    });
+                                    cx.notify();
+                                })),
+                        ),
                     )
                     .child(
-                        small_button("sync-history")
-                            .label(if ws.sync_timeline_loading {
-                                "正在读取…"
-                            } else {
-                                "刷新历史快照"
-                            })
-                            .disabled(ws.sync_timeline_loading)
-                            .on_click(move |_, window, cx| {
-                                history_ws.update(cx, |ws, cx| ws.refresh_sync_timeline(window, cx))
-                            }),
+                        frame("sync-history".into()).child(
+                            small_button("sync-history")
+                                .label(if ws.sync_timeline_state.is_loading() {
+                                    "正在读取…"
+                                } else {
+                                    "刷新历史快照"
+                                })
+                                .disabled(ws.sync_timeline_state.is_loading())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.last_error_from_save = false;
+                                    this.workspace
+                                        .update(cx, |ws, cx| ws.refresh_sync_timeline(window, cx));
+                                    cx.notify();
+                                })),
+                        ),
                     )
                     .when(bound.is_some(), |row| {
                         row.child(
-                            small_button("sync-rotate")
-                                .label("修改同步主密码…")
-                                .disabled(busy || !enabled)
-                                .on_click(move |_, window, cx| {
-                                    open_rotate_sync_password(rotate_ws.clone(), window, cx)
-                                }),
+                            frame("sync-rotate".into()).child(
+                                small_button("sync-rotate")
+                                    .label("修改同步主密码…")
+                                    .disabled(
+                                        busy || !enabled
+                                            || matches!(ws.sync_status, SyncUiStatus::Locked),
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.last_error_from_save = false;
+                                        open_rotate_sync_password(
+                                            this.workspace.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    })),
+                            ),
                         )
                     })
                     .when(enabled, |row| {
                         row.child(
-                            small_button("sync-disable")
-                                .label("在此设备停用同步")
-                                .disabled(busy)
-                                .on_click(move |_, window, cx| {
-                                    disable_ws.update(cx, |ws, cx| ws.disable_sync(window, cx))
-                                }),
+                            frame("sync-disable".into()).child(
+                                small_button("sync-disable")
+                                    .label("在此设备停用同步")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.last_error_from_save = false;
+                                        this.workspace
+                                            .update(cx, |ws, cx| ws.disable_sync(window, cx));
+                                        cx.notify();
+                                    })),
+                            ),
                         )
                     }),
-            );
+            )
+            .when(enabled && !self.last_error_from_save, |el| {
+                el.children(
+                    ws.last_sync_action_error
+                        .as_ref()
+                        .map(|msg| error_banner_el(msg.clone(), cx)),
+                )
+            });
+
+        let auto = card("自动同步")
+            .child(h_flex().child(frame("sync-auto".into()).child(
+                Switch::new("sync-auto").checked(ws.sync_config.auto_sync).label("自动同步")
+                    .on_change(cx.listener(|this, v, window, cx| {
+                        this.workspace.update(cx, |ws, cx| ws.set_sync_auto(*v, window, cx));
+                    })),
+            )))
+            .child(hint(&format!(
+                "即时生效（无需联网）。开启后启动时自动拉取，本地修改 5 秒后自动上传，后台每 {} 秒检查一次。",
+                ws.sync_config.poll_interval_secs.max(60)
+            )));
 
         let presets = [
             JianguoyunWebDav,
@@ -3882,135 +4182,246 @@ impl SyncSettingsForm {
             GenericS3,
         ];
         let providers = row().children(presets.into_iter().enumerate().map(|(ix, kind)| {
-            let form = self.clone();
-            choice_button(("sync-provider", ix), provider == kind, cx)
-                .label(kind.label())
-                .on_click(move |_, window, cx| {
-                    let mut draft = form.draft.borrow_mut();
-                    if draft.provider != kind {
-                        draft.provider = kind;
-                        draft.path_style = kind.default_path_style();
-                        form.endpoint
-                            .update(cx, |s, cx| s.set_value(kind.default_endpoint(), window, cx));
-                        form.secret.update(cx, |s, cx| s.set_value("", window, cx));
-                        form.user.update(cx, |s, cx| s.set_value("", window, cx));
-                        form.probe_result.replace(None);
-                        window.refresh();
-                    }
-                })
+            let id = ("sync-provider", ix);
+            frame(id.into()).child(
+                choice_button(id, provider == kind, cx)
+                    .label(kind.label())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_provider(kind, window, cx)
+                    })),
+            )
         }));
-        let path_form = self.clone();
-        let probe = self.clone();
-        let save = self.clone();
-        let probe_ws = workspace.clone();
-        let save_ws = workspace.clone();
-        let service = card("云存储服务与端到端加密配置").child(providers)
-            .when(!provider.is_webdav(), |el| el
+        let scopes = [
+            ("主机与分组（含密码与内联私钥）", self.draft_scopes.hosts),
+            ("身份与 SSH 密钥库", self.draft_scopes.keychain),
+            ("快捷命令片段", self.draft_scopes.snippets),
+            ("外观偏好与自定义主题", self.draft_scopes.settings_themes),
+        ];
+        let webdav = provider.is_webdav();
+        let feedback = match &self.probe_feedback {
+            Some(Ok(msg)) => Some(
+                hint(msg)
+                    .px_3()
+                    .py_1p5()
+                    .rounded(cx.theme().radius)
+                    .bg(cx.theme().success.opacity(0.14))
+                    .text_color(cx.theme().success),
+            ),
+            Some(Err(msg)) => Some(error_banner_el(msg.clone(), cx)),
+            None if !enabled || self.last_error_from_save => ws
+                .last_sync_action_error
+                .as_ref()
+                .map(|msg| error_banner_el(msg.clone(), cx)),
+            None => None,
+        };
+        let service = card("云存储服务与端到端加密配置")
+            .child(providers)
+            .child(field_block("本机设备名", Input::new(&self.device), cx))
+            .when(!webdav, |el| el
                 .child(field_block("地域 Region", Input::new(&self.region), cx))
                 .child(field_block("存储桶 Bucket（腾讯 COS 请含 -APPID）", Input::new(&self.bucket), cx)))
-            .child(field_block(if provider.is_webdav() { "WebDAV 服务地址" } else { "自定义 Endpoint（选填，留空按地域自动生成）" }, Input::new(&self.endpoint), cx))
-            .child(field_block(if provider.is_webdav() { "同步子目录（如 MicaTerm）" } else { "同步目录前缀" }, Input::new(&self.prefix), cx))
-            .child(field_block(if provider.is_webdav() { "用户名 / 邮箱" } else { "AccessKey ID" }, Input::new(&self.user), cx))
-            .child(field_block(if provider.is_webdav() { "应用密码 / 访问密码" } else { "SecretAccessKey" }, Input::new(&self.secret).mask_toggle(), cx))
-            .when(provider == GenericS3, |el| el.child(Switch::new("sync-path-style").label("使用 Path-Style 寻址（MinIO 等自建服务开启）")
-                .checked(draft.path_style).on_change(move |v, window, _| { path_form.draft.borrow_mut().path_style = *v; window.refresh(); })))
-            .when(provider == JianguoyunWebDav, |el| el.child(hint("坚果云请填写「安全选项 -> 第三方应用管理」生成的应用密码，且必须指定子文件夹").text_color(cx.theme().primary)))
-            .child(field_block("同步加密主密码", Input::new(&self.password).mask_toggle(), cx))
-            .child(hint("所有密码与私钥在上传前均在本地经 Argon2id + XChaCha20-Poly1305 加密，云服务商无法解密；多台设备请输入同一主密码"))
-            .child(row().child(small_button("sync-probe").label(if self.testing.get() { "测试中…" } else { "测试连接" }).disabled(self.testing.get())
-                .on_click(move |_, window, cx| probe_ws.update(cx, |ws, cx| probe.test_connection(ws, window, cx))))
-                .child(small_button("sync-save").primary().label(if enabled { "保存并立即同步" } else { "保存并开启云同步" }).disabled(busy)
-                .on_click(move |_, window, cx| {
-                    let (config, secret) = save.values(save_ws.read(cx), cx);
-                    let password = Zeroizing::new(save.password.read(cx).value().to_string());
-                    save_ws.update(cx, |ws, cx| ws.pair_sync(config, secret, password, window, cx));
-                })))
-            .children(self.probe_result.borrow().as_ref().map(|r| match r {
-                Ok(msg) => hint(msg), Err(msg) => error_banner_el(msg.clone(), cx),
-            }));
-        let auto = self.clone();
-        let scopes = [
-            ("主机与分组（含密码与内联私钥）", draft.scopes.hosts),
-            ("身份与 SSH 密钥库", draft.scopes.keychain),
-            ("快捷命令片段", draft.scopes.snippets),
-            ("外观偏好与自定义主题", draft.scopes.settings_themes),
-        ];
-        let policy = card("同步策略与数据范围")
-            .child(
-                Switch::new("sync-auto")
-                    .checked(draft.auto_sync)
-                    .label("自动同步")
-                    .on_change(move |v, window, _| {
-                        auto.draft.borrow_mut().auto_sync = *v;
-                        window.refresh();
-                    }),
-            )
-            .child(hint(&format!(
-                "保存后生效。启动时拉取，本地修改 5 秒后上传，后台每 {} 秒检查一次。",
-                draft.poll_interval_secs.max(60)
-            )))
-            .children(
-                scopes
-                    .into_iter()
-                    .enumerate()
-                    .map(|(ix, (label, checked))| {
-                        let form = self.clone();
-                        Checkbox::new(("sync-scope", ix))
-                            .label(label)
-                            .checked(checked)
-                            .on_change(move |v, window, _| {
-                                let scopes = &mut form.draft.borrow_mut().scopes;
-                                match ix {
-                                    0 => scopes.hosts = *v,
-                                    1 => scopes.keychain = *v,
-                                    2 => scopes.snippets = *v,
-                                    _ => scopes.settings_themes = *v,
-                                }
-                                window.refresh();
-                            })
-                    }),
-            );
+            .child(field_block(if webdav { "WebDAV 服务地址" } else { "自定义 Endpoint（选填，留空按地域自动生成）" }, Input::new(&self.endpoint), cx))
+            .child(field_block(if webdav { "同步子目录（如 MicaTerm）" } else { "同步目录前缀" }, Input::new(&self.prefix), cx))
+            .child(field_block(if webdav { "用户名 / 邮箱" } else { "AccessKey ID" }, Input::new(&self.user), cx))
+            .child(field_block(if webdav { "应用密码 / 访问密码" } else { "SecretAccessKey" }, Input::new(&self.secret).mask_toggle(), cx))
+            .when(provider == GenericS3, |el| el.child(h_flex().child(frame("sync-path-style".into()).child(
+                Switch::new("sync-path-style").label("使用 Path-Style 寻址（MinIO 等自建服务开启）")
+                    .checked(self.draft_path_style).on_change(cx.listener(|this, v, window, cx| {
+                        this.draft_path_style = *v;
+                        this.invalidate_probe();
+                        this.sync_password_placeholder(window, cx);
+                        cx.notify();
+                    })),
+            ))))
+            .when(provider == JianguoyunWebDav, |el| el.child(hint("坚果云请填写「安全选项 → 第三方应用管理」生成的应用密码，且必须指定子文件夹。").text_color(cx.theme().primary)))
+            .child(field_block("同步加密主密码", frame("sync-password-box".into()).w_full().child(Input::new(&self.password).mask_toggle()), cx))
+            .child(hint("所有密码与私钥在上传前均在本地经 Argon2id + XChaCha20-Poly1305 加密，云服务商无法解密。多台设备请输入同一主密码。"))
+            .child(settings_heading("同步数据范围"))
+            .children(scopes.into_iter().enumerate().map(|(ix, (label, checked))| {
+                let id = ("sync-scope", ix);
+                h_flex().child(frame(id.into()).child(Checkbox::new(id).label(label).checked(checked)
+                    .on_change(cx.listener(move |this, v, _, cx| {
+                        let scopes = &mut this.draft_scopes;
+                        match ix {
+                            0 => scopes.hosts = *v,
+                            1 => scopes.keychain = *v,
+                            2 => scopes.snippets = *v,
+                            _ => scopes.settings_themes = *v,
+                        }
+                        cx.notify();
+                    }))))
+            }))
+            .child(row()
+                .child(frame("sync-probe".into()).child(
+                    small_button("sync-probe").label(if self.probing { "测试中…" } else { "测试连接" })
+                        .disabled(self.probing || busy).on_click(cx.listener(|this, _, window, cx| {
+                            this.test_connection(window, cx);
+                        })),
+                ))
+                .child(frame("sync-save".into()).child(
+                    small_button("sync-save").primary()
+                        .label(if enabled { "保存配置并立即同步" } else { "保存并开启云同步" })
+                        .disabled(busy).on_click(cx.listener(|this, _, window, cx| {
+                            this.invalidate_probe();
+                            this.last_error_from_save = true;
+                            let (config, secret) = this.values(this.workspace.read(cx), cx);
+                            let password = Zeroizing::new(this.password.read(cx).value().to_string());
+                            this.submitted_password = (!password.is_empty()).then(|| password.clone());
+                            this.workspace.update(cx, |ws, cx| ws.pair_sync(config, secret, password, window, cx));
+                            cx.notify();
+                        })),
+                )))
+            .children(feedback);
+
         let history = card("时间节点历史快照")
-            .when(ws.sync_timeline.is_empty(), |el| el.child(hint(if ws.sync_timeline_loading { "正在读取历史快照…" } else { "点击「刷新历史快照」查看云端节点与本机保护点。" })))
+            .children(match &ws.sync_timeline_state {
+                SyncTimelineState::Warning(msg) | SyncTimelineState::Error(msg) => Some(error_banner_el(msg.clone(), cx)),
+                _ => None,
+            })
+            .when(ws.sync_timeline.is_empty(), |el| el.child(hint(match ws.sync_timeline_state {
+                SyncTimelineState::Uninitialized => "点击「刷新历史快照」查看云端节点与本机保护点。",
+                SyncTimelineState::Loading => "正在读取历史快照…",
+                _ => "暂无可显示的历史快照。",
+            })))
             .children(ws.sync_timeline.iter().enumerate().map(|(ix, item)| {
-                let merge_ws = workspace.clone();
-                let rollback_ws = workspace.clone();
                 let merge = item.source.clone();
                 let rollback = item.source.clone();
                 let label = item.label.clone();
+                let merge_id = ("sync-find-missing", ix);
+                let rollback_id = ("sync-rollback", ix);
                 v_flex().w_full().min_w_0().gap_2().border_t_1().border_color(cx.theme().border).pt_2()
                     .child(div().text_xs().child(label.clone()))
-                    .when(item.can_restore, |el| el.child(row()
-                        .child(small_button(("sync-find-missing", ix)).label("合并找回缺失项").disabled(busy)
-                            .on_click(move |_, window, cx| merge_ws.update(cx, |ws, cx| ws.restore_snapshot(merge.clone(), RestoreMode::MergeMissing, window, cx))))
-                        .child(small_button(("sync-rollback", ix)).label("完整回滚…").disabled(busy)
-                            .on_click(move |_, window, cx| {
-                                let (ws, source) = (rollback_ws.clone(), rollback.clone());
-                                open_confirm_dialog("完整回滚到此节点", format!("将自动备份此设备当前状态，并将已启用的数据范围整体还原至「{label}」。该节点之后新增的条目将被移除。"), "备份并完整回滚", window, cx,
+                    .when(item.can_restore, |el| {
+                        let merge_button = small_button(merge_id).label("合并找回缺失项").disabled(busy)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.last_error_from_save = false;
+                                this.workspace.update(cx, |ws, cx| ws.restore_snapshot(merge.clone(), RestoreMode::MergeMissing, window, cx));
+                                cx.notify();
+                            }));
+                        let rollback_button = small_button(rollback_id).label("完整回滚…").disabled(busy)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.last_error_from_save = false;
+                                let ws = this.workspace.clone();
+                                let source = rollback.clone();
+                                open_confirm_dialog("完整回滚到此节点",
+                                    format!("将自动备份此设备当前状态，并将已启用的数据范围整体还原至「{label}」。该节点之后新增的条目将被移除。"),
+                                    "备份并完整回滚", window, cx,
                                     move |window, cx| ws.update(cx, |ws, cx| ws.restore_snapshot(source.clone(), RestoreMode::FullRollback, window, cx)));
-                            }))))
+                                cx.notify();
+                            }));
+                        el.child(if ix == 0 {
+                            row().child(frame(merge_id.into()).child(merge_button))
+                                .child(frame(rollback_id.into()).child(rollback_button))
+                        } else {
+                            row().child(merge_button).child(rollback_button)
+                        })
+                    })
             }));
         v_flex()
             .w_full()
             .min_w_0()
             .gap_4()
             .child(status)
+            .child(auto)
             .child(service)
-            .child(policy)
             .child(history)
     }
 }
 
 fn open_rotate_sync_password(workspace: Entity<MicaWorkspace>, window: &mut Window, cx: &mut App) {
-    let input = cx.new(|cx| InputState::new(window, cx).masked(true));
-    window.open_dialog(cx, move |dialog, _, cx| {
-        let ws = workspace.clone();
+    let input = cx.new(|cx| {
+        InputState::new(window, cx)
+            .masked(true)
+            .placeholder("请输入新的同步主密码")
+    });
+    let first_focus = Cell::new(true);
+    let submitting = Rc::new(Cell::new(false));
+    let error_msg = Rc::new(RefCell::new(Option::<String>::None));
+    let submit = {
+        let submitting = submitting.clone();
+        let error_msg = error_msg.clone();
+        Rc::new(
+            move |input: &Entity<InputState>, window: &mut Window, cx: &mut App| {
+                if submitting.get() {
+                    return;
+                }
+                let value = Zeroizing::new(input.read(cx).value().to_string());
+                if value.trim().is_empty() {
+                    *error_msg.borrow_mut() = Some("请填写新的同步主密码".into());
+                    window.refresh();
+                    return;
+                }
+                submitting.set(true);
+                *error_msg.borrow_mut() = None;
+                window.refresh();
+                let submitting = submitting.clone();
+                let error_msg = error_msg.clone();
+                workspace.update(cx, |ws, cx| {
+                    ws.rotate_sync_password(
+                        value,
+                        Some(Box::new(move |result, window, cx| {
+                            submitting.set(false);
+                            match result {
+                                Ok(rev) => {
+                                    window.close_dialog(cx);
+                                    window.push_notification(
+                                        Notification::success(format!(
+                                            "同步主密码已更新（r{rev}）"
+                                        )),
+                                        cx,
+                                    );
+                                }
+                                Err(err) => *error_msg.borrow_mut() = Some(err.to_string()),
+                            }
+                            window.refresh();
+                        })),
+                        window,
+                        cx,
+                    );
+                });
+            },
+        )
+    };
+    {
+        let submit = submit.clone();
+        let error_msg = error_msg.clone();
+        window
+            .subscribe(&input, cx, move |input, event, window, cx| match event {
+                InputEvent::PressEnter { .. } => submit(&input, window, cx),
+                InputEvent::Change if error_msg.borrow_mut().take().is_some() => {
+                    window.refresh();
+                }
+                _ => {}
+            })
+            .detach();
+    }
+    let [cancel_bounds, ok_bounds] = dialog_button_slots(
+        ["sync-rotate-cancel".into(), "sync-rotate-ok".into()],
+        window,
+        cx,
+    );
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if first_focus.replace(false) {
+            input.focus_handle(cx).focus(window, cx);
+        }
+        let is_submitting = submitting.get();
+        let cancel = submitting.clone();
+        let submit = submit.clone();
         let password = input.clone();
         modal_shell(dialog, cx)
+            .on_ok(|_, _, _| false)
+            .on_cancel(move |_, _, _| !cancel.get())
+            .close_button(!is_submitting)
             .title("修改同步主密码")
             .w(px(440.))
             .child(
                 dialog_body()
+                    .children(
+                        error_msg
+                            .borrow()
+                            .as_ref()
+                            .map(|msg| error_banner_el(msg.clone(), cx)),
+                    )
                     .child(field_block(
                         "新同步主密码",
                         Input::new(&input).mask_toggle(),
@@ -4024,28 +4435,23 @@ fn open_rotate_sync_password(workspace: Entity<MicaWorkspace>, window: &mut Wind
             )
             .footer(
                 modal_footer(cx)
-                    .child(
+                    .child(bounds_frame(&cancel_bounds).child(
                         footer_button("sync-rotate-cancel")
                             .label("取消")
+                            .disabled(is_submitting)
                             .on_click(|_, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
+                    ))
+                    .child(bounds_frame(&ok_bounds).child(
                         footer_button("sync-rotate-ok")
                             .primary()
-                            .label("修改主密码")
-                            .on_click(move |_, window, cx| {
-                                let value = Zeroizing::new(password.read(cx).value().to_string());
-                                if value.trim().is_empty() {
-                                    window.push_notification(
-                                        Notification::error("请填写新的同步主密码"),
-                                        cx,
-                                    );
-                                    return;
-                                }
-                                window.close_dialog(cx);
-                                ws.update(cx, |ws, cx| ws.rotate_sync_password(value, window, cx));
-                            }),
-                    ),
+                            .label(if is_submitting {
+                                "正在修改…"
+                            } else {
+                                "修改主密码"
+                            })
+                            .disabled(is_submitting)
+                            .on_click(move |_, window, cx| submit(&password, window, cx)),
+                    )),
             )
     });
 }
@@ -4065,7 +4471,7 @@ pub fn open_settings_modal_at(
     initial_tab: SettingsTab,
     window: &mut Window,
     cx: &mut App,
-) {
+) -> Rc<std::cell::OnceCell<Entity<SyncSettingsView>>> {
     let data_dir_display = paths.root_dir.display().to_string();
     let logs_dir_display = paths.logs_dir.display().to_string();
     let init_settings = workspace.read(cx).settings.clone();
@@ -4118,7 +4524,18 @@ pub fn open_settings_modal_at(
         .detach();
     });
 
-    let sync_form = std::cell::OnceCell::new();
+    let sync_view: Rc<std::cell::OnceCell<Entity<SyncSettingsView>>> =
+        Rc::new(std::cell::OnceCell::new());
+    if initial_tab == SettingsTab::Sync {
+        let _ = sync_view
+            .get_or_init(|| cx.new(|cx| SyncSettingsView::new(workspace.clone(), window, cx)));
+    }
+    let sync_view_content = sync_view.clone();
+    let tab_bounds: [BoundsSlot; 4] = dialog_button_slots(
+        std::array::from_fn(|ix| ("settings-page", ix).into()),
+        window,
+        cx,
+    );
     let settings_content = move |content: DialogContent, window: &mut Window, cx: &mut App| {
         let pages = [
             (SettingsTab::Themes, "外观与主题", LucideIcon::Palette),
@@ -4155,7 +4572,9 @@ pub fn open_settings_modal_at(
                 let page = active_page.clone();
                 let focus = tabs_focus.clone();
                 let recorder = recorder.clone();
-                Button::new(("settings-page", tab as usize))
+                let sync_view_nav = sync_view_content.clone();
+                let ws_nav = workspace.clone();
+                let button = Button::new(("settings-page", tab as usize))
                     .custom(nav_style)
                     .border_1()
                     .h(px(34.0))
@@ -4166,6 +4585,11 @@ pub fn open_settings_modal_at(
                     .child(div().flex_1())
                     .selected(current == tab)
                     .on_click(move |_, window, cx| {
+                        if tab == SettingsTab::Sync {
+                            let _ = sync_view_nav.get_or_init(|| {
+                                cx.new(|cx| SyncSettingsView::new(ws_nav.clone(), window, cx))
+                            });
+                        }
                         page.set(tab);
                         recorder.update(cx, |r, cx| {
                             r.recording_action = None;
@@ -4173,7 +4597,8 @@ pub fn open_settings_modal_at(
                         });
                         focus.focus(window, cx);
                         window.refresh();
-                    })
+                    });
+                bounds_frame(&tab_bounds[tab as usize]).w_full().child(button)
             }));
         let (title, subtitle) = match current {
             SettingsTab::Themes => (
@@ -4238,9 +4663,9 @@ pub fn open_settings_modal_at(
         };
         match current {
             SettingsTab::Sync => {
-                let form = sync_form
-                    .get_or_init(|| Rc::new(SyncSettingsForm::new(&workspace, window, cx)));
-                return page(form.render(&workspace, cx).into_any_element());
+                let view = sync_view_content
+                    .get_or_init(|| cx.new(|cx| SyncSettingsView::new(workspace.clone(), window, cx)));
+                return page(view.clone().into_any_element());
             }
             SettingsTab::Shortcuts => return page(recorder.clone().into_any_element()),
             SettingsTab::Themes => {
@@ -5369,6 +5794,7 @@ pub fn open_settings_modal_at(
     window.open_dialog(cx, move |dialog, window, cx| {
         let view = window.viewport_size();
         modal_shell(dialog, cx)
+            .on_ok(|_, _, _| false)
             .centered()
             .w((view.width * 0.88).clamp(px(760.0), px(1080.0)))
             .h((view.height * 0.84).clamp(px(500.0), px(688.0)))
@@ -5376,6 +5802,7 @@ pub fn open_settings_modal_at(
             .overflow_hidden()
             .content(settings_content.clone())
     });
+    sync_view
 }
 
 fn terminal_font_preview(

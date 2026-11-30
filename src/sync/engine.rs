@@ -121,6 +121,13 @@ fn cached_master(
         .transpose()
 }
 
+pub fn has_cached_master_key(config: &SyncConfig, credentials: &dyn CredentialStore) -> bool {
+    config
+        .vault_id
+        .as_deref()
+        .is_some_and(|id| matches!(cached_master(credentials, id), Ok(Some(_))))
+}
+
 fn cache_master(
     credentials: &dyn CredentialStore,
     id: &str,
@@ -249,6 +256,9 @@ pub async fn setup_or_pair_vault(
     secret: &SyncBackendSecret,
     password: &str,
     previous_scopes: &SyncScopeConfig,
+    meta_vault_id: Option<&str>,
+    clean_local_if_new_vault: Option<&LocalSyncState>,
+    require_existing_manifest: bool,
 ) -> Result<(SyncConfig, ConfirmedSync), SyncError> {
     let config = round.config;
     let client = build_sync_client(config, secret, round.http.clone())?;
@@ -273,8 +283,21 @@ pub async fn setup_or_pair_vault(
         let keys = SyncSubkeys::derive(master, &id);
         verify_manifest(&manifest, &keys)?;
         let head = open_verified_head(&client, &keys, manifest, etag).await?;
+        let switching_vault = meta_vault_id.is_some_and(|old| old != id.as_str());
+        let round = if switching_vault {
+            &SyncRound {
+                local: clean_local_if_new_vault.unwrap_or(round.local),
+                last_commit_id: None,
+                http: round.http.clone(),
+                ..*round
+            }
+        } else {
+            round
+        };
         // When another device rotated the password, our base still uses our previous cached key.
-        let base = if round.last_commit_id == Some(head.head_bundle.commit_id.as_str()) {
+        let base = if switching_vault {
+            None
+        } else if round.last_commit_id == Some(head.head_bundle.commit_id.as_str()) {
             Some(head.head_bundle.clone())
         } else if let Some(old) = &cached {
             round
@@ -299,13 +322,23 @@ pub async fn setup_or_pair_vault(
         cache_master(round.credentials, &id, master)?;
         (id, result)
     } else {
+        if require_existing_manifest {
+            return Err(SyncError::NotFound(
+                "远端同步清单 manifest.json 不存在；若需在空目录重新初始化金库，请先点击「在此设备停用同步」后再开启".into(),
+            ));
+        }
         let id = Uuid::new_v4().to_string();
         let kdf = KdfParams::default();
         let master = password_key(password, &kdf).await?;
         let keys = SyncSubkeys::derive(&master, &id);
+        let local = if meta_vault_id.is_some() {
+            clean_local_if_new_vault.unwrap_or(round.local)
+        } else {
+            round.local
+        };
         let payload = merge_vault_payloads(
             None,
-            &round.local.payload,
+            &local.payload,
             &Default::default(),
             &config.scopes,
             false,
@@ -348,7 +381,7 @@ pub async fn execute_sync_round(round: &SyncRound<'_>) -> Result<SyncRoundOutcom
     let (head, merged) = match base {
         Ok(Some((bundle, raw))) if bundle.commit_id == manifest.head_commit_id => {
             let merged = round.merge(Some(&bundle), &bundle.payload);
-            if !merged.needs_push {
+            if !merged.needs_push && merged.local_merged == round.local.payload {
                 return Ok(SyncRoundOutcome::UpToDate {
                     revision: manifest.head_revision,
                 });
@@ -414,12 +447,12 @@ pub async fn rotate_vault_master_password(
         merged.remote_next,
     )
     .await?;
-    cache_master(round.credentials, id, &master)?;
     atomic_write(
         &round.paths.sync_dir.join("base_snapshot.mica.enc"),
         &published.head.raw_head_bytes,
     )
     .map_err(storage_error)?;
+    cache_master(round.credentials, id, &master)?;
     Ok(ConfirmedSync {
         bundle: published.head.head_bundle,
         keys,
@@ -482,7 +515,11 @@ pub async fn load_snapshot_timeline(
         let preview = if let Some(keys) = &keys {
             match file.location.open(client.as_ref(), keys, vault).await {
                 Ok(b) => Some(b),
-                Err(SyncError::CorruptedSnapshot(_)) => None,
+                Err(
+                    SyncError::CorruptedSnapshot(_)
+                    | SyncError::ResourceLimitExceeded(_)
+                    | SyncError::Storage(_),
+                ) => None,
                 Err(e) => return Err(e),
             }
         } else {
@@ -812,7 +849,7 @@ mod tests {
                 false,
                 now,
             );
-            self.snapshot = apply_merged_payload_to_local(
+            let (snapshot, cleanup_err) = apply_merged_payload_to_local(
                 &self.store,
                 &self.paths,
                 &self.credentials,
@@ -827,6 +864,8 @@ mod tests {
                 now,
             )
             .unwrap();
+            assert!(cleanup_err.is_none());
+            self.snapshot = snapshot;
         }
 
         async fn pair(&mut self, server: &Server, pass: &str) -> Result<(), SyncError> {
@@ -836,6 +875,9 @@ mod tests {
                 &password(),
                 pass,
                 &self.config.scopes,
+                self.meta.vault_id.as_deref(),
+                None,
+                self.config.enabled && self.config.vault_id.is_some(),
             )
             .await?;
             self.config = config;
@@ -891,7 +933,16 @@ mod tests {
         };
         let round = b.round(&local, &server);
         assert!(matches!(
-            setup_or_pair_vault(&round, &invalid, "", &previous_scopes).await,
+            setup_or_pair_vault(
+                &round,
+                &invalid,
+                "",
+                &previous_scopes,
+                b.meta.vault_id.as_deref(),
+                None,
+                true
+            )
+            .await,
             Err(SyncError::AuthFailed(_))
         ));
         assert_eq!(
@@ -908,12 +959,29 @@ mod tests {
             ..b.round(&local, &server)
         };
         assert!(matches!(
-            setup_or_pair_vault(&wrong_round, &password(), "master", &previous_scopes).await,
+            setup_or_pair_vault(
+                &wrong_round,
+                &password(),
+                "master",
+                &previous_scopes,
+                b.meta.vault_id.as_deref(),
+                None,
+                true
+            )
+            .await,
             Err(SyncError::VaultMismatch { .. })
         ));
-        let (config, confirmed) = setup_or_pair_vault(&round, &password(), "", &previous_scopes)
-            .await
-            .unwrap();
+        let (config, confirmed) = setup_or_pair_vault(
+            &round,
+            &password(),
+            "",
+            &previous_scopes,
+            b.meta.vault_id.as_deref(),
+            None,
+            true,
+        )
+        .await
+        .unwrap();
         b.config = config;
         b.apply(
             &local,
@@ -925,6 +993,237 @@ mod tests {
         assert!(b.snapshot.hosts.get("A").is_some() && b.snapshot.hosts.get("B").is_some());
         a.sync(&server).await.unwrap();
         assert!(a.snapshot.hosts.get("A").is_some() && a.snapshot.hosts.get("B").is_some());
+    }
+
+    #[tokio::test]
+    async fn pairing_another_vault_drops_old_tombstones_and_ancestry() {
+        let dav = Mutex::new(Dav::default());
+        let server = Server::start(false, move |r| {
+            std::future::ready(dav.lock().unwrap().respond(r))
+        })
+        .await;
+        let mut device = Device::new(&server.endpoint, "shared");
+        device.pair(&server, "old master").await.unwrap();
+        let original = device.capture();
+        let next_config = SyncConfig {
+            remote_prefix: "another-vault".into(),
+            vault_id: None,
+            ..device.config.clone()
+        };
+        let client = build_sync_client(&next_config, &password(), server.http.clone()).unwrap();
+        let kdf = crate::sync::crypto::fast_for_tests();
+        let master = derive_from_password("next master", &kdf).unwrap();
+        let keys = SyncSubkeys::derive(&master, "next");
+        let remote = publish_merged_snapshot(
+            &client,
+            &keys,
+            &next_config,
+            "next",
+            &kdf,
+            None,
+            original.payload,
+        )
+        .await
+        .unwrap();
+        // The new vault has a cached key, but the on-disk base belongs to the old vault.
+        cache_master(&device.credentials, "next", &master).unwrap();
+        device.snapshot.hosts.remove_cascade("shared");
+        device
+            .snapshot
+            .hosts
+            .upsert(HostNode::new_folder("local folder", None));
+        let local = device.capture();
+        assert!(local.payload.tombstones.contains_key("host:shared"));
+        let old_meta = std::mem::take(&mut device.meta);
+        let clean = device.capture();
+        device.meta = old_meta;
+        let round = SyncRound {
+            config: &next_config,
+            ..device.round(&local, &server)
+        };
+        let (bound, confirmed) = setup_or_pair_vault(
+            &round,
+            &password(),
+            "",
+            &device.config.scopes,
+            device.meta.vault_id.as_deref(),
+            Some(&clean),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bound.vault_id.as_deref(), Some("next"));
+        assert_eq!(
+            confirmed.bundle.parent_commit_ids,
+            [remote.head.head_bundle.commit_id]
+        );
+        assert!(confirmed.bundle.payload.tombstones.is_empty());
+        assert!(confirmed.bundle.payload.hosts.contains_key("shared"));
+        assert_eq!(confirmed.bundle.payload.hosts.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn missing_manifest_requires_explicit_reinitialization_with_a_clean_payload() {
+        let dav = Mutex::new(Dav::default());
+        let server = Server::start(false, move |r| {
+            std::future::ready(dav.lock().unwrap().respond(r))
+        })
+        .await;
+        let mut device = Device::new(&server.endpoint, "old");
+        device.pair(&server, "master").await.unwrap();
+        let client =
+            cached_client(&device.config, &device.credentials, server.http.clone()).unwrap();
+        client.delete_object("manifest.json").await.unwrap();
+        device.snapshot.hosts.remove_cascade("old");
+        let local = device.capture();
+        assert!(local.payload.tombstones.contains_key("host:old"));
+        let old_meta = std::mem::take(&mut device.meta);
+        let clean = device.capture();
+        device.meta = old_meta;
+        let args = device.meta.vault_id.as_deref();
+        assert!(matches!(
+            setup_or_pair_vault(&device.round(&local, &server), &password(), "master", &device.config.scopes, args, Some(&clean), true).await,
+            Err(SyncError::NotFound(message)) if message.contains("在此设备停用同步")
+        ));
+        assert!(client.get_object("manifest.json").await.unwrap().is_none());
+        device.config.enabled = false;
+        let (bound, first) = setup_or_pair_vault(
+            &device.round(&local, &server),
+            &password(),
+            "master",
+            &device.config.scopes,
+            args,
+            Some(&clean),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_ne!(bound.vault_id, device.meta.vault_id);
+        assert!(first.bundle.parent_commit_ids.is_empty());
+        assert!(first.bundle.payload.tombstones.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reenabling_hosts_applies_a_local_only_merge_without_publishing() {
+        let dav = Arc::new(Mutex::new(Dav::default()));
+        let wire = dav.clone();
+        let server = Server::start(false, move |r| {
+            std::future::ready(wire.lock().unwrap().respond(r))
+        })
+        .await;
+        let mut device = Device::new(&server.endpoint, "host");
+        device.snapshot.hosts.nodes[0].parent_id = Some("removed-folder".into());
+        let before = device.capture();
+        let (mut config, first) = setup_or_pair_vault(
+            &device.round(&before, &server),
+            &password(),
+            "master",
+            &device.config.scopes,
+            None,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        // The cloud head has repaired the dangling parent. While hosts are excluded the
+        // device keeps its own tree, even though it has already recorded that same head.
+        config.scopes.hosts = false;
+        device.config = config;
+        device.apply(
+            &before,
+            &first.bundle.payload,
+            &first.keys,
+            Some(&first.bundle),
+            false,
+        );
+        assert_eq!(
+            device.snapshot.hosts.nodes[0].parent_id.as_deref(),
+            Some("removed-folder")
+        );
+        device.config.scopes.hosts = true;
+        let local = device.capture();
+        dav.lock().unwrap().requests.clear();
+        let SyncRoundOutcome::Confirmed(pull) = execute_sync_round(&device.round(&local, &server))
+            .await
+            .unwrap()
+        else {
+            panic!("a local-only merge still needs applying");
+        };
+        assert_eq!(pull.bundle.commit_id, first.bundle.commit_id);
+        device.apply(
+            &local,
+            &pull.bundle.payload,
+            &pull.keys,
+            Some(&pull.bundle),
+            false,
+        );
+        assert!(
+            device.store.load_snapshot().unwrap().hosts.nodes[0]
+                .parent_id
+                .is_none()
+        );
+        assert!(
+            dav.lock()
+                .unwrap()
+                .requests
+                .iter()
+                .all(|(method, _, _)| method == "GET")
+        );
+    }
+
+    #[tokio::test]
+    async fn timeline_keeps_valid_previews_alongside_unsupported_and_oversized_backups() {
+        use crate::sync::crypto::{seal_snapshot_bundle, tests::oversized_bundle_bytes};
+        let mut device = Device::new("https://example.com", "local");
+        device.config.vault_id = Some("v".into());
+        let master = MasterSyncKey::from_hex(&"ab".repeat(32)).unwrap();
+        cache_master(&device.credentials, "v", &master).unwrap();
+        let keys = cached_subkeys(&device.config, &device.credentials).unwrap();
+        let mut bundle = SyncSnapshotBundle {
+            schema_version: SCHEMA_VERSION,
+            vault_id: "v".into(),
+            commit_id: "head".into(),
+            revision: 1,
+            parent_commit_ids: vec![],
+            created_at_ms: 1,
+            device_id: "d".into(),
+            device_name: "local".into(),
+            payload: SyncVaultPayload::default(),
+        };
+        let dir = &device.paths.sync_backups_dir;
+        std::fs::create_dir(dir).unwrap();
+        std::fs::write(
+            dir.join("valid.mica.enc"),
+            seal_snapshot_bundle(&bundle, &keys).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("large.mica.enc"),
+            oversized_bundle_bytes(&bundle, &keys),
+        )
+        .unwrap();
+        bundle.schema_version += 1;
+        std::fs::write(
+            dir.join("future.mica.enc"),
+            seal_snapshot_bundle(&bundle, &keys).unwrap(),
+        )
+        .unwrap();
+        let items = load_snapshot_timeline(
+            &device.config,
+            &device.credentials,
+            &device.paths,
+            SyncHttpClient::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(items.len(), 3);
+        for item in items {
+            let SnapshotSource::LocalBackup { file_name, .. } = item.source else {
+                panic!("expected local backup")
+            };
+            assert_eq!(item.can_restore, file_name == "valid.mica.enc");
+            assert_eq!(item.label.contains("旧密钥或无法预览"), !item.can_restore);
+        }
     }
 
     #[tokio::test]

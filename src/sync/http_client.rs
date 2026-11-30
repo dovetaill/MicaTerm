@@ -164,13 +164,31 @@ fn check_relative_path(path: &str) -> Result<(), SyncError> {
 }
 
 /// Endpoint segments are already URL-escaped. Object keys and query values are raw UTF-8.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NormalizedSyncTarget {
     base: String,
     key_prefix: String,
     pub region: String,
     webdav: bool,
     jianguoyun: bool,
+}
+
+pub fn is_same_sync_target(a: &SyncConfig, b: &SyncConfig) -> bool {
+    if a.provider != b.provider
+        || a.username_or_access_key.trim() != b.username_or_access_key.trim()
+        || (a.provider == SyncProviderKind::GenericS3 && a.path_style != b.path_style)
+    {
+        return false;
+    }
+    match (NormalizedSyncTarget::new(a), NormalizedSyncTarget::new(b)) {
+        (Ok(ta), Ok(tb)) => ta == tb,
+        _ => {
+            a.endpoint.trim().trim_end_matches('/') == b.endpoint.trim().trim_end_matches('/')
+                && a.remote_prefix.trim_matches('/') == b.remote_prefix.trim_matches('/')
+                && a.region.trim() == b.region.trim()
+                && a.bucket.trim() == b.bucket.trim()
+        }
+    }
 }
 
 impl NormalizedSyncTarget {
@@ -332,6 +350,14 @@ impl NormalizedSyncTarget {
         let href_base = Url::parse(&uri.to_string())
             .map_err(|e| SyncError::Storage(format!("WebDAV 目录地址无效：{e}")))?;
         Ok((directory, uri, href_base))
+    }
+
+    pub(super) fn dav_is_self_directory(directory: &Url, href: &str) -> Result<bool, SyncError> {
+        let resolved = directory
+            .join(href)
+            .map_err(|e| SyncError::Storage(format!("WebDAV 返回了无效的 href：{e}")))?;
+        Ok(decode_component(resolved.path().trim_end_matches('/'))?
+            == decode_component(directory.path().trim_end_matches('/'))?)
     }
 
     pub(super) fn dav_child_name(directory: &Url, href: &str) -> Result<Option<String>, SyncError> {
@@ -750,6 +776,32 @@ mod tests {
         assert!(
             matches!(get("/large", DEFAULT_TIMEOUT).await, Err(SyncError::ResourceLimitExceeded(s)) if s.contains("64 MiB"))
         );
+    }
+
+    #[test]
+    fn target_identity_uses_normalized_location_account_and_addressing() {
+        let a = SyncConfig::default();
+        let mut b = SyncConfig {
+            endpoint: String::new(),
+            remote_prefix: format!("/{}/", a.remote_prefix),
+            ..a.clone()
+        };
+        assert!(is_same_sync_target(&a, &b));
+        b.endpoint = a.endpoint.trim_end_matches('/').into();
+        assert!(is_same_sync_target(&a, &b));
+        b.username_or_access_key = "another-user".into();
+        assert!(!is_same_sync_target(&a, &b));
+
+        let s3 = SyncConfig {
+            provider: GenericS3,
+            bucket: "bucket".into(),
+            endpoint: String::new(),
+            path_style: false,
+            ..a
+        };
+        let mut other = s3.clone();
+        other.path_style = true;
+        assert!(!is_same_sync_target(&s3, &other));
     }
 
     #[test]

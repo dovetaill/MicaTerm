@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use super::model::{RemoteManifest, SyncError, SyncSnapshotBundle};
+use super::model::{RemoteManifest, SCHEMA_VERSION, SyncError, SyncSnapshotBundle};
 
 const MAGIC: &[u8; 9] = b"MICASYNC\x01";
 const MAX_JSON_BYTES: usize = 32 * 1024 * 1024;
@@ -214,6 +214,7 @@ pub fn open_snapshot_bundle(
         return Err(oversized_snapshot());
     }
     let bundle: SyncSnapshotBundle = serde_json::from_slice(&json).map_err(corrupted)?;
+    check_schema_version(bundle.schema_version)?;
     if bundle.vault_id != expected_vault_id || bundle.commit_id != commit_id {
         return Err(corrupted(
             "bundle identity disagrees with the authenticated header",
@@ -257,11 +258,21 @@ pub fn verify_manifest(manifest: &RemoteManifest, keys: &SyncSubkeys) -> Result<
         .map_err(|_| SyncError::ManifestTampered)?;
     manifest_mac(manifest, keys)?
         .verify_slice(&tag)
-        .map_err(|_| SyncError::ManifestTampered)
+        .map_err(|_| SyncError::ManifestTampered)?;
+    check_schema_version(manifest.schema_version)
+}
+
+fn check_schema_version(version: u32) -> Result<(), SyncError> {
+    if version != SCHEMA_VERSION {
+        return Err(SyncError::Storage(format!(
+            "不支持的云同步数据格式版本 v{version}（当前支持 v{SCHEMA_VERSION}），请升级客户端"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::sync::model::{SCHEMA_VERSION, SyncVaultPayload};
 
@@ -320,6 +331,26 @@ mod tests {
         assert_eq!(
             verify_manifest(&manifest, &keys),
             Err(SyncError::ManifestTampered)
+        );
+        manifest.schema_version += 1;
+        assert_eq!(
+            verify_manifest(&manifest, &keys),
+            Err(SyncError::ManifestTampered)
+        );
+        sign_manifest(&mut manifest, &keys).unwrap();
+        let version_error = SyncError::Storage(format!(
+            "不支持的云同步数据格式版本 v{}（当前支持 v{SCHEMA_VERSION}），请升级客户端",
+            manifest.schema_version
+        ));
+        assert_eq!(verify_manifest(&manifest, &keys), Err(version_error));
+        let future = SyncSnapshotBundle {
+            schema_version: manifest.schema_version,
+            ..bundle()
+        };
+        let encrypted = seal_snapshot_bundle(&future, &keys).unwrap();
+        assert!(
+            matches!(open_snapshot_bundle(&encrypted, &keys, "vault", None),
+            Err(SyncError::Storage(message)) if message.contains("请升级客户端"))
         );
         manifest.key_verifier_b64 = STANDARD.encode([0; 31]);
         assert_eq!(
@@ -418,11 +449,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn authenticated_oversized_gzip_is_rejected_before_json_parsing() {
-        let keys = SyncSubkeys::derive(&MasterSyncKey([7; 32]), "vault");
-        let bundle = bundle();
-        let mut bytes = seal_snapshot_bundle(&bundle, &keys).unwrap();
+    pub(in crate::sync) fn oversized_bundle_bytes(
+        bundle: &SyncSnapshotBundle,
+        keys: &SyncSubkeys,
+    ) -> Vec<u8> {
+        let mut bytes = seal_snapshot_bundle(bundle, keys).unwrap();
         let header_len = 10 + bundle.commit_id.len();
         bytes.truncate(header_len + 24);
         let mut gzip = GzEncoder::new(Vec::new(), Compression::fast());
@@ -436,11 +467,18 @@ mod tests {
                 XNonce::from_slice(&bytes[header_len..]),
                 Payload {
                     msg: &gzip.finish().unwrap(),
-                    aad: aad("vault", &bundle.commit_id).as_bytes(),
+                    aad: aad(&bundle.vault_id, &bundle.commit_id).as_bytes(),
                 },
             )
             .unwrap();
         bytes.extend(body);
+        bytes
+    }
+
+    #[test]
+    fn authenticated_oversized_gzip_is_rejected_before_json_parsing() {
+        let keys = SyncSubkeys::derive(&MasterSyncKey([7; 32]), "vault");
+        let bytes = oversized_bundle_bytes(&bundle(), &keys);
         assert!(matches!(
             open_snapshot_bundle(&bytes, &keys, "vault", None),
             Err(SyncError::ResourceLimitExceeded(_))

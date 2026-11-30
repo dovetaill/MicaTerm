@@ -1570,3 +1570,721 @@ fn applying_a_cloud_snapshot_keeps_in_flight_edits_and_refreshes_only_on_reconne
         }).detach();
     });
 }
+
+#[test]
+fn sync_settings_inputs_buttons_pairing_and_modals_work_end_to_end() {
+    use std::{
+        cell::RefCell,
+        collections::HashMap,
+        rc::Rc,
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
+
+    use gpui_kit::{
+        AsyncWindowContext, ElementId, Entity, Focusable as _, Keystroke, ScrollDelta, ScrollEvent,
+        component::input::{InputState, SelectAll},
+    };
+    use mica_term_gpui::{
+        domain::SnippetItem,
+        storage::store::KEY_SYNC_CONFIG,
+        sync::{
+            engine::SnapshotSource,
+            model::{SyncConfig, SyncError, SyncProviderKind},
+        },
+        ui::{
+            modals::dialog_button_bounds,
+            workspace::{SyncTimelineState, SyncUiStatus},
+        },
+    };
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+        sync::oneshot,
+    };
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct Requests {
+        total: usize,
+        propfind: usize,
+        manifest_puts: usize,
+    }
+
+    async fn serve_dav(
+        listener: TcpListener,
+        requests: Arc<Mutex<Requests>>,
+        mut stop: oneshot::Receiver<()>,
+    ) {
+        let mut files = HashMap::<String, Vec<u8>>::new();
+        let etag = |body: &[u8]| {
+            use sha2::{Digest, Sha256};
+            format!("\"{:x}\"", Sha256::digest(body))
+        };
+        loop {
+            let socket = tokio::select! {
+                stopped = &mut stop => { stopped.unwrap(); return; }
+                client = listener.accept() => client.unwrap().0,
+            };
+            let mut socket = BufReader::new(socket);
+            let mut request = String::new();
+            socket.read_line(&mut request).await.unwrap();
+            let mut words = request.split_ascii_whitespace();
+            let (method, path) = (words.next().unwrap(), words.next().unwrap());
+            assert_eq!(words.next(), Some("HTTP/1.1"));
+            let mut headers = HashMap::new();
+            loop {
+                let mut line = String::new();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0, "truncated headers");
+                if line == "\r\n" {
+                    break;
+                }
+                let (key, value) = line.split_once(':').unwrap();
+                headers.insert(key.to_ascii_lowercase(), value.trim().to_owned());
+            }
+            let header = |name: &str| headers.get(name).map(String::as_str);
+            let mut body = vec![0; header("content-length").unwrap_or("0").parse().unwrap()];
+            socket.read_exact(&mut body).await.unwrap();
+            {
+                let mut seen = requests.lock().unwrap();
+                seen.total += 1;
+                seen.propfind += usize::from(method == "PROPFIND");
+                seen.manifest_puts +=
+                    usize::from(method == "PUT" && path == "/dav/MicaSync/manifest.json");
+            }
+            let mut extra = String::new();
+            let (status, reply) = if header("authorization") != Some("Basic dXNlcjpwYXNz") {
+                extra = "WWW-Authenticate: Basic realm=\"MicaSync\"\r\n".into();
+                (401, vec![])
+            } else if !path.starts_with("/dav/MicaSync/") {
+                (404, vec![])
+            } else {
+                match method {
+                    "MKCOL" if files.contains_key(path) => (405, vec![]),
+                    "MKCOL" => {
+                        files.insert(path.into(), vec![]);
+                        (201, vec![])
+                    }
+                    "PROPFIND" if files.contains_key(path) => {
+                        let mut xml = format!(
+                            "<multistatus xmlns='DAV:'><response><href>{path}</href><propstat><status>HTTP/1.1 200 OK</status><prop><resourcetype><collection/></resourcetype></prop></propstat></response>"
+                        );
+                        match header("depth") {
+                            Some("0") => {}
+                            Some("1") => {
+                                for (key, value) in &files {
+                                    if let Some(name) = key.strip_prefix(path)
+                                        && !name.is_empty()
+                                        && !name.contains('/')
+                                    {
+                                        xml.push_str(&format!("<response><href>{name}</href><propstat><status>HTTP/1.1 200 OK</status><prop><getcontentlength>{}</getcontentlength><getetag>{}</getetag></prop></propstat></response>", value.len(), etag(value)));
+                                    }
+                                }
+                            }
+                            depth => panic!("unexpected PROPFIND depth {depth:?}"),
+                        }
+                        xml.push_str("</multistatus>");
+                        (207, xml.into_bytes())
+                    }
+                    "GET" if let Some(value) = files.get(path) => {
+                        extra = format!("ETag: {}\r\n", etag(value));
+                        (200, value.clone())
+                    }
+                    "PUT"
+                        if header("if-none-match") == Some("*") && files.contains_key(path)
+                            || header("if-match").is_some_and(|tag| {
+                                files.get(path).map(|v| etag(v)).as_deref() != Some(tag)
+                            }) =>
+                    {
+                        (412, vec![])
+                    }
+                    "PUT" => {
+                        extra = format!("ETag: {}\r\n", etag(&body));
+                        let replaced = files.insert(path.into(), body).is_some();
+                        (if replaced { 204 } else { 201 }, vec![])
+                    }
+                    "DELETE" if files.remove(path).is_some() => (204, vec![]),
+                    "GET" | "DELETE" | "PROPFIND" => (404, vec![]),
+                    _ => (405, vec![]),
+                }
+            };
+            let status = http::StatusCode::from_u16(status).unwrap();
+            let head = format!(
+                "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                reply.len()
+            );
+            socket.get_mut().write_all(head.as_bytes()).await.unwrap();
+            socket.get_mut().write_all(&reply).await.unwrap();
+        }
+    }
+
+    fn redraw(window: &mut Window, cx: &mut App) {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    }
+
+    async fn frame(ui: &mut AsyncWindowContext) {
+        ui.background_executor().timer(Duration::from_millis(25)).await;
+        ui.update(redraw).unwrap();
+    }
+
+    async fn frames(
+        ui: &mut AsyncWindowContext,
+        count: usize,
+        mut check: impl FnMut(&mut Window, &mut App),
+    ) {
+        for _ in 0..count {
+            frame(ui).await;
+            ui.update(&mut check).unwrap();
+        }
+    }
+
+    async fn wait_for(
+        ui: &mut AsyncWindowContext,
+        operation: &str,
+        mut done: impl FnMut(&mut Window, &mut App) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            frame(ui).await;
+            if ui.update(&mut done).unwrap() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {operation}");
+        }
+    }
+
+    // Only the right pane scrolls. Re-measure after every real wheel event.
+    fn reveal(
+        window: &mut Window,
+        cx: &mut App,
+        bounds: impl Fn(&App) -> Bounds<Pixels>,
+    ) -> Bounds<Pixels> {
+        let viewport = window.viewport_size();
+        let modal_top = (viewport.height - px(500.)) / 2.;
+        let top = modal_top + px(100.);
+        let bottom = modal_top + px(500. - 24.);
+        let center = point((viewport.width + px(208.)) / 2., (top + bottom) / 2.);
+        for _ in 0..16 {
+            let target = bounds(cx);
+            assert!(target.size.width > px(0.) && target.size.height > px(0.), "{target:?}");
+            if target.top() >= top && target.bottom() <= bottom {
+                return target;
+            }
+            let dy = (center.y - target.center().y).clamp(px(-260.), px(260.));
+            window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: center,
+                    delta: ScrollDelta::Pixels(point(px(0.), dy)),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            redraw(window, cx);
+        }
+        panic!("control {:?} did not scroll inside {top:?}..{bottom:?}", bounds(cx));
+    }
+
+    fn click_dialog(id: impl Into<ElementId>, window: &mut Window, cx: &mut App) {
+        let id = id.into();
+        let bounds = dialog_button_bounds(id.clone(), window, cx)
+            .unwrap_or_else(|| panic!("dialog button {id:?} is missing"));
+        assert!(Bounds::new(Point::default(), window.viewport_size()).contains(&bounds.center()));
+        click(bounds.center(), window, cx);
+    }
+
+    fn replace_text(value: &str, window: &mut Window, cx: &mut App) {
+        for key in ["ctrl-a", "backspace"] {
+            window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+        }
+        for ch in value.chars() {
+            let key = Keystroke::parse_with_os(&ch.to_string(), cx.platform_info().os).unwrap();
+            assert!(window.dispatch_keystroke(key, cx), "unhandled character {ch:?}");
+        }
+    }
+
+    async fn exercise(
+        ui: &mut AsyncWindowContext,
+        workspace: Entity<MicaWorkspace>,
+        paths: AppPaths,
+        endpoint: String,
+        requests: Arc<Mutex<Requests>>,
+    ) {
+        use SyncProviderKind::{AliyunOss, GenericS3, GenericWebDav, TencentCos};
+        const INPUTS: [&str; 8] =
+            ["device", "endpoint", "prefix", "region", "bucket", "user", "secret", "password"];
+        let counts = || *requests.lock().unwrap();
+        let states = Rc::new(RefCell::new(vec![SyncTimelineState::Uninitialized]));
+        let (sync_cell, observation) = ui
+            .update(|window, cx| {
+                assert_eq!(window.viewport_size(), size(px(880.), px(560.)));
+                assert_eq!(
+                    workspace.read(cx).sync_timeline_state,
+                    SyncTimelineState::Uninitialized
+                );
+                let seen = states.clone();
+                let observation = cx.observe(&workspace, move |ws, cx| {
+                    let state = &ws.read(cx).sync_timeline_state;
+                    let mut seen = seen.borrow_mut();
+                    if seen.last() != Some(state) {
+                        seen.push(state.clone());
+                    }
+                });
+                let sync_cell = open_settings_modal_at(
+                    workspace.clone(),
+                    paths.clone(),
+                    SettingsTab::Themes,
+                    window,
+                    cx,
+                );
+                redraw(window, cx);
+                assert!(sync_cell.get().is_none());
+                (sync_cell, observation)
+            })
+            .unwrap();
+        let tab = |tab: SettingsTab| ("settings-page", tab as usize);
+        let (view, nav_focus) = ui
+            .update(|window, cx| {
+                click_dialog(tab(SettingsTab::Sync), window, cx);
+                (
+                    sync_cell.get().expect("the Sync navigation click creates the view").clone(),
+                    window.focused(cx).expect("navigation focus"),
+                )
+            })
+            .unwrap();
+        let view_id = view.entity_id();
+        let input = |name: &str, cx: &App| view.read(cx).input(name).unwrap().clone();
+        let ids = |cx: &App| INPUTS.map(|name| input(name, cx).entity_id());
+        let values = |cx: &App| INPUTS.map(|name| input(name, cx).read(cx).value());
+        let (initial_ids, initial_values) = ui.update(|_, cx| (ids(cx), values(cx))).unwrap();
+        let stable = |cx: &App| {
+            assert_eq!(sync_cell.get().unwrap().entity_id(), view_id);
+            assert_eq!(ids(cx), initial_ids);
+        };
+        frames(ui, 12, |window, cx| {
+            stable(cx);
+            assert_eq!(values(cx), initial_values);
+            assert!(nav_focus.is_focused(window));
+            assert!(window.focused_input(cx).is_none());
+        })
+        .await;
+        ui.update(|window, cx| {
+            assert_eq!(workspace.read(cx).sync_timeline_state, SyncTimelineState::Ready);
+            assert!(workspace.read(cx).sync_timeline.is_empty());
+            assert_eq!(counts(), Requests::default());
+            window.dispatch_keystroke(Keystroke::parse("enter").unwrap(), cx);
+        })
+        .unwrap();
+        frames(ui, 2, |window, cx| assert!(window.has_active_dialog(cx))).await;
+
+        let button = |id: ElementId, ui: &mut AsyncWindowContext| {
+            ui.update(|window, cx| {
+                let target = reveal(window, cx, |cx| {
+                    view.read(cx)
+                        .button_bounds(id.clone())
+                        .unwrap_or_else(|| panic!("missing sync control {id:?}"))
+                });
+                click(target.center(), window, cx);
+            })
+            .unwrap();
+        };
+        let select =
+            async |index: usize, provider: SyncProviderKind, ui: &mut AsyncWindowContext| {
+                button(("sync-provider", index).into(), ui);
+                frames(ui, 2, |window, cx| {
+                    stable(cx);
+                    assert_eq!(view.read(cx).draft_provider(), provider);
+                    for name in ["region", "bucket"] {
+                        let focus = input(name, cx).focus_handle(cx);
+                        assert_eq!(
+                            window.is_action_available_in(&SelectAll, &focus),
+                            !provider.is_webdav(),
+                            "{name} on {provider:?}"
+                        );
+                    }
+                    assert_eq!(
+                        view.read(cx).button_bounds("sync-path-style").is_some(),
+                        provider == GenericS3
+                    );
+                })
+                .await;
+            };
+        for (index, provider) in [(2, TencentCos), (3, AliyunOss), (5, GenericS3)] {
+            select(index, provider, ui).await;
+        }
+        let original = ui.update(|_, cx| view.read(cx).draft_path_style()).unwrap();
+        button("sync-path-style".into(), ui);
+        frames(ui, 2, |_, cx| assert_eq!(view.read(cx).draft_path_style(), !original)).await;
+        select(1, GenericWebDav, ui).await;
+
+        let fill = async |name: &str, value: &str, ui: &mut AsyncWindowContext| {
+            let field = ui
+                .update(|window, cx| {
+                    let field = input(name, cx);
+                    let bounds = reveal(window, cx, |cx| field.read(cx).input_bounds());
+                    click(bounds.center(), window, cx);
+                    field
+                })
+                .unwrap();
+            let focused = |window: &Window, cx: &App| {
+                stable(cx);
+                assert!(field.focus_handle(cx).is_focused(window), "{name} lost focus");
+            };
+            frames(ui, 2, |window, cx| focused(window, cx)).await;
+            ui.update(|window, cx| replace_text(value, window, cx)).unwrap();
+            frames(ui, 2, |window, cx| {
+                focused(window, cx);
+                assert_eq!(field.read(cx).value().as_ref(), value, "{name}");
+            })
+            .await;
+        };
+        let draft = [
+            ("device", "TestBench"),
+            ("endpoint", endpoint.as_str()),
+            ("prefix", "MicaSync"),
+            ("user", "user"),
+            ("secret", "pass"),
+        ];
+        for (name, value) in draft {
+            fill(name, value, ui).await;
+        }
+        let check_draft = |cx: &App| {
+            stable(cx);
+            for (name, value) in draft {
+                assert_eq!(input(name, cx).read(cx).value().as_ref(), value, "{name}");
+            }
+        };
+        let password = ui
+            .update(|_, cx| {
+                check_draft(cx);
+                let password = input("password", cx);
+                assert_eq!(
+                    password.read(cx).presentation().placeholder().as_str(),
+                    "首次开启或接入已有金库必填"
+                );
+                assert!(password.read(cx).presentation().is_masked());
+                password
+            })
+            .unwrap();
+        for masked in [false, true] {
+            ui.update(|window, cx| {
+                let b = reveal(window, cx, |cx| {
+                    view.read(cx).button_bounds("sync-password-box").unwrap()
+                });
+                click(point(b.right() - px(16.), b.center().y), window, cx);
+            })
+            .unwrap();
+            frames(ui, 2, |_, cx| assert_eq!(password.read(cx).presentation().is_masked(), masked))
+                .await;
+        }
+        let mut expected_scopes = [true; 4];
+        for ix in [0, 0, 1, 1, 3, 3, 2] {
+            button(("sync-scope", ix).into(), ui);
+            expected_scopes[ix] = !expected_scopes[ix];
+            frames(ui, 2, |_, cx| {
+                let s = view.read(cx).draft_scopes();
+                assert_eq!([s.hosts, s.keychain, s.snippets, s.settings_themes], expected_scopes);
+            })
+            .await;
+        }
+        for page in [SettingsTab::Shortcuts, SettingsTab::Sync] {
+            ui.update(|window, cx| click_dialog(tab(page), window, cx)).unwrap();
+            frames(ui, 2, |window, cx| {
+                check_draft(cx);
+                assert!(!view.read(cx).draft_scopes().snippets);
+                assert_eq!(
+                    window.is_action_available_in(&SelectAll, &password.focus_handle(cx)),
+                    page == SettingsTab::Sync
+                );
+            })
+            .await;
+        }
+        assert_eq!(
+            *states.borrow(),
+            [
+                SyncTimelineState::Uninitialized,
+                SyncTimelineState::Loading,
+                SyncTimelineState::Ready
+            ]
+        );
+        drop(observation);
+        button(("sync-scope", 2usize).into(), ui);
+        frames(ui, 2, |_, cx| assert!(view.read(cx).draft_scopes().snippets)).await;
+
+        let settled = |_: &mut Window, cx: &mut App| {
+            let ws = workspace.read(cx);
+            !matches!(ws.sync_status, SyncUiStatus::Syncing(_))
+                && !ws.sync_timeline_state.is_loading()
+        };
+        button("sync-save".into(), ui);
+        wait_for(ui, "missing-password validation", settled).await;
+        ui.update(|_, cx| {
+            let ws = workspace.read(cx);
+            assert_eq!(ws.sync_status, SyncUiStatus::Disabled);
+            assert!(!ws.sync_config.enabled);
+            assert_eq!(
+                ws.last_sync_action_error.as_deref(),
+                Some(SyncError::MissingMasterKey.to_string().as_str())
+            );
+            assert!(view.read(cx).last_error_from_save());
+        })
+        .unwrap();
+        let before_probe = counts();
+        button("sync-probe".into(), ui);
+        wait_for(ui, "connection probe", |_, cx| !view.read(cx).probing()).await;
+        ui.update(|_, cx| {
+            let feedback = view.read(cx).probe_feedback();
+            assert!(matches!(feedback, Some(Ok(msg)) if msg.contains("连接成功")), "{feedback:?}");
+        })
+        .unwrap();
+        assert!(counts().propfind > before_probe.propfind);
+
+        fill("password", "master-1", ui).await;
+        button("sync-save".into(), ui);
+        wait_for(ui, "pairing and r1 history", settled).await;
+        let check_revision = |revision, cx: &App| {
+            let ws = workspace.read(cx);
+            assert_eq!(ws.last_sync_action_error, None);
+            assert!(
+                matches!(ws.sync_status, SyncUiStatus::Idle { revision: r, .. } if r == revision),
+                "{:?}",
+                ws.sync_status
+            );
+            assert_eq!(ws.sync_timeline_state, SyncTimelineState::Ready);
+            assert!(
+                ws.sync_timeline.iter().any(|item| matches!(
+                    item.source,
+                    SnapshotSource::Remote { .. }
+                ) && item.can_restore
+                    && item.revision == Some(revision)),
+                "missing cloud r{revision}: {:?}",
+                ws.sync_timeline
+            );
+        };
+        frames(ui, 2, |_, cx| {
+            check_revision(1, cx);
+            let config = &workspace.read(cx).sync_config;
+            assert!(config.enabled && config.auto_sync);
+            assert_eq!(config.device_name, "TestBench");
+            assert_eq!(password.read(cx).value().as_ref(), "");
+            assert_eq!(
+                password.read(cx).presentation().placeholder().as_str(),
+                "本机已解锁，不换绑金库可留空"
+            );
+        })
+        .await;
+        select(5, GenericS3, ui).await;
+        ui.update(|_, cx| {
+            for name in ["user", "secret"] {
+                assert_eq!(input(name, cx).read(cx).value().as_ref(), "");
+            }
+        })
+        .unwrap();
+        select(1, GenericWebDav, ui).await;
+        ui.update(|_, cx| check_draft(cx)).unwrap();
+        let before_auto = counts();
+        button("sync-auto".into(), ui);
+        ui.update(|_, cx| {
+            assert!(!workspace.read(cx).sync_config.auto_sync);
+            // redb holds an exclusive lock. Read the committed bytes before any later sync can write them.
+            let copy = paths.root_dir.join("after-auto-switch.redb");
+            std::fs::copy(&paths.db_path, &copy).unwrap();
+            let store = WorkspaceStore::open(copy).unwrap();
+            assert!(!store.read_kv_json::<SyncConfig>(KEY_SYNC_CONFIG).unwrap().unwrap().auto_sync);
+        })
+        .unwrap();
+        frames(ui, 2, |_, cx| {
+            assert!(!workspace.read(cx).sync_config.auto_sync);
+            assert_eq!(counts(), before_auto);
+        })
+        .await;
+
+        button("sync-rotate".into(), ui);
+        let new_password: Entity<InputState> = ui
+            .update(|window, cx| {
+                redraw(window, cx);
+                let focused =
+                    window.focused_input(cx).expect("first frame focuses the new password");
+                let field = focused.as_input().unwrap().clone();
+                assert_eq!(
+                    field.read(cx).presentation().placeholder().as_str(),
+                    "请输入新的同步主密码"
+                );
+                field
+            })
+            .unwrap();
+        frames(ui, 12, |window, cx| assert!(new_password.focus_handle(cx).is_focused(window)))
+            .await;
+        let initial_y = ui
+            .update(|window, cx| {
+                let y = new_password.read(cx).input_bounds().top();
+                window.dispatch_keystroke(Keystroke::parse("enter").unwrap(), cx);
+                y
+            })
+            .unwrap();
+        frames(ui, 2, |window, cx| {
+            assert!(dialog_button_bounds("sync-rotate-ok", window, cx).is_some());
+            assert!(new_password.focus_handle(cx).is_focused(window));
+            assert!(
+                new_password.read(cx).input_bounds().top() > initial_y,
+                "inline error above the password"
+            );
+            assert_eq!(counts(), before_auto);
+        })
+        .await;
+        ui.update(|window, cx| {
+            let b = new_password.read(cx).input_bounds();
+            assert!(Bounds::new(Point::default(), window.viewport_size()).contains(&b.center()));
+            click(b.center(), window, cx);
+        })
+        .unwrap();
+        frames(ui, 2, |window, cx| assert!(new_password.focus_handle(cx).is_focused(window))).await;
+        ui.update(|window, cx| replace_text("master-2", window, cx)).unwrap();
+        frames(ui, 2, |window, cx| {
+            assert!(new_password.focus_handle(cx).is_focused(window));
+            assert_eq!(new_password.read(cx).value().as_ref(), "master-2");
+            assert_eq!(new_password.read(cx).input_bounds().top(), initial_y);
+        })
+        .await;
+        ui.update(|window, cx| window.dispatch_keystroke(Keystroke::parse("enter").unwrap(), cx))
+            .unwrap();
+        wait_for(ui, "password rotation, r2 history and dialog exit", |window, cx| {
+            settled(window, cx) && dialog_button_bounds("sync-rotate-ok", window, cx).is_none()
+        })
+        .await;
+        ui.update(|window, cx| {
+            check_revision(2, cx);
+            assert_eq!(counts().manifest_puts, before_auto.manifest_puts + 1);
+            assert!(
+                window.has_active_dialog(cx)
+                    && dialog_button_bounds(tab(SettingsTab::Sync), window, cx).is_some()
+            );
+            let first = &workspace.read(cx).sync_timeline[0];
+            assert!(
+                first.can_restore
+                    && first.revision == Some(2)
+                    && matches!(first.source, SnapshotSource::Remote { .. })
+            );
+            workspace.update(cx, |ws, cx| {
+                ws.save_snippet(
+                    SnippetItem {
+                        id: "after-rotation".into(),
+                        title: "After r2".into(),
+                        group: String::new(),
+                        command: "pwd".into(),
+                        auto_enter: false,
+                    },
+                    cx,
+                )
+            });
+        })
+        .unwrap();
+        let has_snippet =
+            |cx: &App| workspace.read(cx).snippets.iter().any(|s| s.id == "after-rotation");
+        let backup_count = || {
+            std::fs::read_dir(&paths.sync_backups_dir)
+                .unwrap()
+                .map(Result::unwrap)
+                .filter(|entry| {
+                    let name = entry.file_name();
+                    let name = name.to_str().unwrap();
+                    name.starts_with("pre-rollback-")
+                        && name.ends_with(".mica.enc")
+                        && entry.metadata().unwrap().len() > 0
+                })
+                .count()
+        };
+        let before_rollback = counts();
+        for confirm in [false, true] {
+            button(("sync-rollback", 0usize).into(), ui);
+            frames(ui, 2, |window, cx| {
+                assert!(dialog_button_bounds("confirm-dialog-ok", window, cx).is_some());
+                assert!(has_snippet(cx));
+            })
+            .await;
+            if !confirm {
+                ui.update(|window, cx| {
+                    window.dispatch_keystroke(Keystroke::parse("enter").unwrap(), cx)
+                })
+                .unwrap();
+                frames(ui, 12, |window, cx| {
+                    assert!(dialog_button_bounds("confirm-dialog-ok", window, cx).is_some());
+                    assert!(has_snippet(cx));
+                    assert_eq!(counts(), before_rollback);
+                })
+                .await;
+            }
+            let id = if confirm { "confirm-dialog-ok" } else { "confirm-dialog-cancel" };
+            ui.update(|window, cx| click_dialog(id, window, cx)).unwrap();
+            wait_for(ui, id, |window, cx| {
+                dialog_button_bounds("confirm-dialog-ok", window, cx).is_none()
+                    && settled(window, cx)
+            })
+            .await;
+            ui.update(|window, cx| {
+                assert!(
+                    window.has_active_dialog(cx)
+                        && dialog_button_bounds(tab(SettingsTab::Sync), window, cx).is_some()
+                );
+                assert_eq!(workspace.read(cx).last_sync_action_error, None);
+                assert_eq!(has_snippet(cx), !confirm);
+                assert_eq!(backup_count(), usize::from(confirm));
+                if !confirm {
+                    assert_eq!(counts(), before_rollback);
+                }
+            })
+            .unwrap();
+        }
+    }
+
+    let dir = TestDirectory(
+        std::env::temp_dir().join(format!("mica-sync-settings-{}", uuid::Uuid::new_v4())),
+    );
+    let paths = AppPaths::from_root(&dir.0).unwrap();
+    std::fs::create_dir(&paths.sync_backups_dir).unwrap();
+    let store = WorkspaceStore::open(&paths.db_path).unwrap();
+    let snapshot = store.load_snapshot().unwrap();
+    let runtime =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let endpoint = format!("http://{}/dav/", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Requests::default()));
+    let (stop, stopped) = oneshot::channel();
+    let server = runtime.spawn(serve_dav(listener, requests.clone(), stopped));
+    let handle = runtime.handle().clone();
+    gpui_kit::platform::headless().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
+        gpui_kit::init(cx);
+        assert!(!cx.reduce_motion());
+        register_keybindings(cx);
+        register_bundled_fonts(cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(880.), px(560.)),
+                cx,
+            ))),
+            ..TitleBar::window_options()
+        };
+        let (window, workspace) = gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| {
+                MicaWorkspace::new(
+                    paths.clone(),
+                    store,
+                    snapshot,
+                    Arc::new(MemoryCredentialStore::default()),
+                    handle,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .unwrap();
+        let ui = window.update(cx, |_, window, cx| window.to_async(cx)).unwrap();
+        ui.spawn(async move |ui| {
+            exercise(ui, workspace, paths, endpoint, requests).await;
+            ui.update(|_, cx| cx.quit()).unwrap();
+        })
+        .detach();
+    });
+    stop.send(()).unwrap();
+    runtime.block_on(server).unwrap();
+}

@@ -17,8 +17,8 @@ use super::{
     http_client::{HttpFailure, NormalizedSyncTarget, SyncHttpClient},
     merge::merge_vault_payloads,
     model::{
-        RemoteManifest, SCHEMA_VERSION, SyncBackendSecret, SyncConfig, SyncError, SyncScopeConfig,
-        SyncSnapshotBundle, SyncVaultPayload,
+        RemoteManifest, SCHEMA_VERSION, SyncBackendSecret, SyncConfig, SyncError, SyncProviderKind,
+        SyncScopeConfig, SyncSnapshotBundle, SyncVaultPayload,
     },
     s3::S3Backend,
     webdav::WebDavBackend,
@@ -65,6 +65,24 @@ pub fn build_sync_client(
     let target = NormalizedSyncTarget::new(config)?;
     let user = &config.username_or_access_key;
     let password = &secret.password_or_secret_key;
+    match config.provider {
+        SyncProviderKind::JianguoyunWebDav if user.trim().is_empty() || password.is_empty() => {
+            return Err(SyncError::AuthFailed(
+                "请填写坚果云账号邮箱与第三方应用密码".into(),
+            ));
+        }
+        SyncProviderKind::GenericWebDav if user.trim().is_empty() && !password.is_empty() => {
+            return Err(SyncError::AuthFailed(
+                "填写 WebDAV 访问密码时请一并填写用户名".into(),
+            ));
+        }
+        provider if !provider.is_webdav() && (user.trim().is_empty() || password.is_empty()) => {
+            return Err(SyncError::AuthFailed(
+                "请填写对象存储 AccessKey ID 与 SecretAccessKey".into(),
+            ));
+        }
+        _ => {}
+    }
     Ok(if config.provider.is_webdav() {
         SyncRemoteClient::WebDav(WebDavBackend::new(target, http, user, password))
     } else {
@@ -331,6 +349,7 @@ struct CommitNode {
 struct CommitGraph {
     nodes: BTreeMap<String, CommitNode>,
     paths: HashMap<String, String>,
+    foreign_or_corrupted: HashSet<String>,
 }
 
 impl CommitGraph {
@@ -377,6 +396,9 @@ impl CommitGraph {
             .iter()
             .map(|f| f.rel_path.as_str())
             .filter(|path| {
+                if self.foreign_or_corrupted.contains(*path) {
+                    return false;
+                }
                 if let Some(id) = self.paths.get(*path) {
                     return !known.contains(id);
                 }
@@ -399,10 +421,24 @@ impl CommitGraph {
     ) -> Result<Option<Snapshot>, SyncError> {
         let mut last = None;
         for path in paths {
-            if !self.paths.contains_key(path) {
-                let snapshot = Snapshot::read(backend, keys, vault, path).await?;
-                self.insert(&snapshot.path, &snapshot.bundle);
-                last = Some(snapshot);
+            if !self.paths.contains_key(path) && !self.foreign_or_corrupted.contains(path) {
+                match Snapshot::read(backend, keys, vault, path).await {
+                    Ok(snapshot) => {
+                        self.insert(&snapshot.path, &snapshot.bundle);
+                        last = Some(snapshot);
+                    }
+                    // Snapshots sealed under a rotated key, a replaced vault, or an aborted
+                    // upload cannot authenticate under `(vault, keys)` and are not sibling commits.
+                    Err(SyncError::CorruptedSnapshot(reason)) => {
+                        tracing::warn!(
+                            path,
+                            error = %reason,
+                            "跳过无法用当前金库密钥验签的远端快照文件"
+                        );
+                        self.foreign_or_corrupted.insert(path.into());
+                    }
+                    Err(err) => return Err(err),
+                }
             }
         }
         Ok(last)
@@ -464,7 +500,7 @@ async fn merge_branches(
     if let Some(h) = base {
         let unknown = paths
             .iter()
-            .map(|path| &graph.paths[*path])
+            .filter_map(|path| graph.paths.get(*path))
             .chain(latest.map(|s| &s.manifest.head_commit_id));
         if unknown.filter(|id| !merged.contains(*id)).any(|id| {
             !graph
@@ -933,6 +969,41 @@ mod tests {
         atomic::{AtomicBool, Ordering},
     };
     use tokio::sync::Notify;
+
+    #[test]
+    fn client_checks_credentials_for_the_selected_provider() {
+        use SyncProviderKind::*;
+        for (provider, user, secret, valid) in [
+            (JianguoyunWebDav, "  ", "pass", false),
+            (JianguoyunWebDav, "user", "", false),
+            (GenericWebDav, "", "pass", false),
+            (GenericWebDav, "", "", true),
+            (GenericWebDav, "user", "", true),
+            (GenericS3, "  ", "secret", false),
+            (GenericS3, "key", "", false),
+            (GenericS3, "key", "secret", true),
+        ] {
+            let cfg = SyncConfig {
+                provider,
+                endpoint: "https://example.com".into(),
+                bucket: "bucket".into(),
+                username_or_access_key: user.into(),
+                ..Default::default()
+            };
+            let secret = SyncBackendSecret {
+                password_or_secret_key: secret.into(),
+            };
+            let client = build_sync_client(&cfg, &secret, SyncHttpClient::default());
+            if valid {
+                assert!(client.is_ok(), "{provider:?}");
+            } else {
+                assert!(
+                    matches!(client, Err(SyncError::AuthFailed(_))),
+                    "{provider:?}"
+                );
+            }
+        }
+    }
 
     fn keys() -> SyncSubkeys {
         SyncSubkeys::derive(&MasterSyncKey::from_hex(&"11".repeat(32)).unwrap(), "vault")

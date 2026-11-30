@@ -1,6 +1,6 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use http::{HeaderName, HeaderValue, Method, StatusCode, Uri, header};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use roxmltree::{Document, Node};
 
 use super::{
@@ -177,13 +177,41 @@ impl WebDavBackend {
         let doc = multistatus(&bytes)?;
         let mut files = Vec::new();
         for response in elements(doc.root_element(), "response") {
-            if let Some(line) = child_text(response, "status")
-                && dav_status(line)? != StatusCode::OK
-            {
+            let href = child_text(response, "href");
+            let mut failure = child_text(response, "status")
+                .map(dav_status)
+                .transpose()?
+                .filter(|status| *status != StatusCode::OK);
+            let href = match href {
+                Some(href) if !NormalizedSyncTarget::dav_is_self_directory(&base, href)? => href,
+                _ => {
+                    if failure.is_none() {
+                        if href.is_none() {
+                            return Err(SyncError::Storage("WebDAV 响应缺少 href".into()));
+                        }
+                        for stat in elements(response, "propstat") {
+                            let status = propstat_status(stat)?;
+                            if status == StatusCode::OK {
+                                failure = None;
+                                break;
+                            }
+                            failure.get_or_insert(status);
+                        }
+                    }
+                    if let Some(status) = failure {
+                        HttpResponse {
+                            status,
+                            headers: HeaderMap::new(),
+                            body: Bytes::new(),
+                        }
+                        .require(&self.target, &[StatusCode::OK])?;
+                    }
+                    continue;
+                }
+            };
+            if failure.is_some() {
                 continue;
             }
-            let href = child_text(response, "href")
-                .ok_or_else(|| SyncError::Storage("WebDAV 响应缺少 href".into()))?;
             let Some(name) = NormalizedSyncTarget::dav_child_name(&base, href)? else {
                 continue;
             };
@@ -192,9 +220,7 @@ impl WebDavBackend {
             let mut collection = false;
             let mut found = false;
             for stat in elements(response, "propstat") {
-                let line = child_text(stat, "status")
-                    .ok_or_else(|| SyncError::Storage("WebDAV 属性组缺少状态码".into()))?;
-                if dav_status(line)? != StatusCode::OK {
+                if propstat_status(stat)? != StatusCode::OK {
                     continue;
                 }
                 let prop = child(stat, "prop")
@@ -259,6 +285,13 @@ fn dav_status(line: &str) -> Result<StatusCode, SyncError> {
         .nth(1)
         .and_then(|s| StatusCode::from_bytes(s.as_bytes()).ok())
         .ok_or_else(|| SyncError::Storage(format!("WebDAV 属性状态无效：{line}")))
+}
+
+fn propstat_status(stat: Node<'_, '_>) -> Result<StatusCode, SyncError> {
+    dav_status(
+        child_text(stat, "status")
+            .ok_or_else(|| SyncError::Storage("WebDAV 属性组缺少状态码".into()))?,
+    )
 }
 
 #[cfg(test)]
@@ -489,6 +522,34 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn webdav_in_memory_http() {
         exercise(false).await;
+    }
+
+    #[tokio::test]
+    async fn list_propagates_directory_failures_but_accepts_a_successful_property_group() {
+        let denied = "<status>HTTP/1.1 403 Forbidden</status>";
+        let denied_prop = format!("<propstat>{denied}</propstat>");
+        let ok_prop = "<propstat><status>HTTP/1.1 200 OK</status></propstat>";
+        for (response, ok) in [
+            (denied.to_owned(), false),
+            (format!("<href>./</href>{denied}{ok_prop}"), false),
+            (format!("<href>./</href>{denied_prop}{denied_prop}"), false),
+            (format!("<href>./</href>{denied_prop}{ok_prop}"), true),
+            (format!("<href>denied</href>{denied}"), true),
+        ] {
+            let xml =
+                format!("<multistatus xmlns='DAV:'><response>{response}</response></multistatus>");
+            let server =
+                Server::start(false, move |_| std::future::ready(reply(207, xml.clone()))).await;
+            let backend =
+                build_sync_client(&config(&server.endpoint), &password(), server.http.clone())
+                    .unwrap();
+            let result = backend.list_objects("snapshots/").await;
+            if ok {
+                assert!(result.unwrap().is_empty());
+            } else {
+                assert!(matches!(result, Err(SyncError::AuthFailed(s)) if s.contains("403")));
+            }
+        }
     }
 
     #[tokio::test]

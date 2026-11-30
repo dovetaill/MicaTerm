@@ -39,7 +39,7 @@ use zeroize::Zeroizing;
 use crate::storage::store::{KEY_SYNC_CONFIG, KEY_SYNC_META};
 use crate::sync::{
     engine::{self, RestoreMode, SnapshotListItem, SnapshotSource, SyncRound, SyncRoundOutcome},
-    http_client::SyncHttpClient,
+    http_client::{SyncHttpClient, is_same_sync_target},
     local_store::{LocalSyncMeta, LocalSyncState, apply_merged_payload_to_local, extract_local_sync_state},
     merge::merge_vault_payloads,
     model::{SyncBackendSecret, SyncConfig, SyncError, SyncSnapshotBundle, SyncVaultPayload},
@@ -1065,11 +1065,29 @@ enum SyncCompletion {
     Restore(engine::PreparedRestore),
 }
 
-enum SyncOperation {
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SyncTimelineState {
+    #[default]
+    Uninitialized,
+    Loading,
+    Ready,
+    Warning(String),
+    Error(String),
+}
+
+impl SyncTimelineState {
+    pub fn is_loading(&self) -> bool {
+        matches!(self, Self::Loading)
+    }
+}
+
+pub(super) type SyncActionCallback = Box<dyn FnOnce(Result<u64, SyncError>, &mut Window, &mut App)>;
+
+enum SyncOperation<C = SyncActionCallback> {
     Round,
     Pair(SyncBackendSecret, Zeroizing<String>),
     Restore(SnapshotSource, RestoreMode),
-    Rotate(Zeroizing<String>),
+    Rotate(Zeroizing<String>, Option<C>),
 }
 
 pub struct MicaWorkspace {
@@ -1078,6 +1096,9 @@ pub struct MicaWorkspace {
     sync_meta: LocalSyncMeta,
     pub snippets_initialized: bool,
     local_mutation_seq: u64,
+    sync_epoch: u64,
+    pub last_sync_action_error: Option<String>,
+    pub(super) sync_password_clear_seq: u64,
     sync_in_flight: bool,
     sync_queued_rerun: bool,
     sync_queued_manual: bool,
@@ -1087,7 +1108,7 @@ pub struct MicaWorkspace {
     sync_window: gpui_kit::AnyWindowHandle,
     pub sync_status: SyncUiStatus,
     pub sync_timeline: Vec<SnapshotListItem>,
-    pub sync_timeline_loading: bool,
+    pub sync_timeline_state: SyncTimelineState,
     store: WorkspaceStore,
     pub(super) credentials: Arc<dyn CredentialStore>,
     known_hosts: KnownHostsStore,
@@ -1278,29 +1299,26 @@ impl MicaWorkspace {
 
         let config = store.read_kv_json::<SyncConfig>(KEY_SYNC_CONFIG);
         let meta = store.read_kv_json::<LocalSyncMeta>(KEY_SYNC_META);
-        let (sync_config, sync_meta, sync_status) = match (config, meta) {
-            (Ok(config), Ok(meta)) => {
-                let config = config.unwrap_or_default();
-                let meta = meta.unwrap_or_default();
-                let status = if config.enabled {
-                    match engine::cached_subkeys(&config, credentials.as_ref()) {
-                        Ok(_) => SyncUiStatus::Idle {
-                            last_sync_ms: None,
-                            revision: meta.last_revision,
-                        },
-                        Err(SyncError::MissingMasterKey) => SyncUiStatus::Locked,
-                        Err(err) => SyncUiStatus::Error(err.to_string()),
-                    }
-                } else {
-                    SyncUiStatus::Disabled
-                };
-                (config, meta, status)
+        let read_errors = [config.as_ref().err(), meta.as_ref().err()]
+            .into_iter()
+            .flatten()
+            .map(|err| format!("{err:#}"))
+            .collect::<Vec<_>>();
+        let sync_config = config.ok().flatten().unwrap_or_default();
+        let sync_meta = meta.ok().flatten().unwrap_or_default();
+        let sync_status = if !read_errors.is_empty() {
+            SyncUiStatus::Error(format!("读取本机同步配置失败：{}", read_errors.join("；")))
+        } else if sync_config.enabled {
+            match engine::cached_subkeys(&sync_config, credentials.as_ref()) {
+                Ok(_) => SyncUiStatus::Idle {
+                    last_sync_ms: None,
+                    revision: sync_meta.last_revision,
+                },
+                Err(SyncError::MissingMasterKey) => SyncUiStatus::Locked,
+                Err(err) => SyncUiStatus::Error(err.to_string()),
             }
-            (Err(err), _) | (_, Err(err)) => (
-                SyncConfig::default(),
-                LocalSyncMeta::default(),
-                SyncUiStatus::Error(format!("读取本机同步配置失败：{err:#}")),
-            ),
+        } else {
+            SyncUiStatus::Disabled
         };
         let mut workspace = Self {
             paths,
@@ -1309,6 +1327,9 @@ impl MicaWorkspace {
             sync_status,
             snippets_initialized: snap.snippets_initialized,
             local_mutation_seq: 0,
+            sync_epoch: 0,
+            last_sync_action_error: None,
+            sync_password_clear_seq: 0,
             sync_in_flight: false,
             sync_queued_rerun: false,
             sync_queued_manual: false,
@@ -1317,7 +1338,7 @@ impl MicaWorkspace {
             sync_http: SyncHttpClient::default(),
             sync_window: window.window_handle(),
             sync_timeline: Vec::new(),
-            sync_timeline_loading: false,
+            sync_timeline_state: SyncTimelineState::Uninitialized,
             store,
             credentials,
             known_hosts,
@@ -1370,7 +1391,7 @@ impl MicaWorkspace {
         let workspace = cx.entity();
         let paths = self.paths.clone();
         window.defer(cx, move |window, cx| {
-            open_settings_modal_at(workspace, paths, SettingsTab::Sync, window, cx)
+            open_settings_modal_at(workspace, paths, SettingsTab::Sync, window, cx);
         });
     }
 
@@ -1399,9 +1420,52 @@ impl MicaWorkspace {
         }));
     }
 
+    pub(super) fn set_sync_auto(
+        &mut self,
+        auto_sync: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let config = SyncConfig {
+            auto_sync,
+            ..self.sync_config.clone()
+        };
+        if let Err(err) = self.store.write_kv_json(KEY_SYNC_CONFIG, &config) {
+            let message = format!("保存自动同步偏好失败：{err:#}");
+            self.last_sync_action_error = Some(message.clone());
+            window.push_notification(Notification::error(message), cx);
+            cx.notify();
+            return;
+        }
+        self.sync_config.auto_sync = auto_sync;
+        if !auto_sync {
+            self.sync_poll_task = None;
+            self.sync_debounce_task = None;
+            if !self.sync_in_flight && self.sync_status == SyncUiStatus::PendingPush {
+                self.sync_status = if self.sync_config.enabled {
+                    SyncUiStatus::Idle {
+                        last_sync_ms: None,
+                        revision: self.sync_meta.last_revision,
+                    }
+                } else {
+                    SyncUiStatus::Disabled
+                };
+            }
+        } else if self.sync_config.enabled {
+            self.start_sync_poll(false, cx);
+        }
+        window.refresh();
+        cx.notify();
+    }
+
     fn schedule_sync(&mut self, manual: bool, cx: &mut Context<Self>) {
         self.sync_queued_manual |= manual;
-        if !self.sync_in_flight {
+        if !self.sync_in_flight
+            && !matches!(
+                self.sync_status,
+                SyncUiStatus::Locked | SyncUiStatus::Error(_)
+            )
+        {
             self.sync_status = SyncUiStatus::PendingPush;
         }
         let handle = self.sync_window;
@@ -1411,6 +1475,7 @@ impl MicaWorkspace {
                 let _ = weak.update(cx, |ws, cx| ws.trigger_sync(false, Some(window), cx));
             });
         }));
+        cx.notify();
     }
 
     pub fn record_syncable_mutation(&mut self, cx: &mut Context<Self>) {
@@ -1421,7 +1486,11 @@ impl MicaWorkspace {
         cx.notify();
     }
 
-    fn capture_sync_state(&mut self, now: i64) -> Result<LocalSyncState, SyncError> {
+    fn capture_sync_state(
+        &mut self,
+        now: i64,
+        meta: Option<&mut LocalSyncMeta>,
+    ) -> Result<LocalSyncState, SyncError> {
         extract_local_sync_state(
             &self.hosts,
             &self.keychain,
@@ -1430,7 +1499,7 @@ impl MicaWorkspace {
             self.snippets_initialized,
             self.credentials.as_ref(),
             &self.paths,
-            &mut self.sync_meta,
+            meta.unwrap_or(&mut self.sync_meta),
             &self.sync_config.device_id,
             now,
         )
@@ -1488,12 +1557,13 @@ impl MicaWorkspace {
     pub(super) fn rotate_sync_password(
         &mut self,
         password: Zeroizing<String>,
+        on_done: Option<SyncActionCallback>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.run_sync_operation(
             self.sync_config.clone(),
-            SyncOperation::Rotate(password),
+            SyncOperation::Rotate(password, on_done),
             true,
             Some(window),
             cx,
@@ -1518,17 +1588,34 @@ impl MicaWorkspace {
 
     fn report_sync_error(
         &mut self,
-        err: SyncError,
+        err: &SyncError,
+        is_pair: bool,
+        has_callback: bool,
         manual: bool,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if manual && let Some(window) = window {
+        if manual && !has_callback && let Some(window) = window {
             window.push_notification(Notification::error(err.to_string()), cx);
         }
-        self.sync_status = match err {
-            SyncError::MissingMasterKey | SyncError::InvalidMasterPassword => SyncUiStatus::Locked,
-            _ => SyncUiStatus::Error(err.to_string()),
+        if !has_callback {
+            self.last_sync_action_error = Some(err.to_string());
+        }
+        self.sync_status = if !self.sync_config.enabled {
+            SyncUiStatus::Disabled
+        } else {
+            match err {
+                SyncError::MissingMasterKey | SyncError::InvalidMasterPassword
+                    if !(is_pair
+                        && engine::has_cached_master_key(
+                            &self.sync_config,
+                            self.credentials.as_ref(),
+                        )) =>
+                {
+                    SyncUiStatus::Locked
+                }
+                _ => SyncUiStatus::Error(err.to_string()),
+            }
         };
         cx.notify();
     }
@@ -1538,29 +1625,75 @@ impl MicaWorkspace {
         config: SyncConfig,
         operation: SyncOperation,
         manual: bool,
-        window: Option<&mut Window>,
+        mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
+        // Keep the window callback on the UI thread. Only the operation data goes to Tokio.
+        let (operation, on_done, label) = match operation {
+            SyncOperation::Round => (SyncOperation::Round, None, "云同步"),
+            SyncOperation::Pair(secret, password) => {
+                (SyncOperation::Pair(secret, password), None, "保存并同步")
+            }
+            SyncOperation::Restore(source, mode) => {
+                (SyncOperation::Restore(source, mode), None, "恢复历史快照")
+            }
+            SyncOperation::Rotate(password, done) => (
+                SyncOperation::<()>::Rotate(password, None),
+                done,
+                "修改同步主密码",
+            ),
+        };
         if self.sync_in_flight {
             if let Some(window) = window {
-                window.push_notification(Notification::info("正在同步，完成后即可执行此操作"), cx);
+                let message = "正在同步，完成后即可执行此操作";
+                window.push_notification(Notification::info(message), cx);
+                if let Some(done) = on_done {
+                    done(Err(SyncError::Storage(message.into())), window, cx);
+                }
             }
             return;
         }
-        let before = match self.capture_sync_state(chrono::Utc::now().timestamp_millis()) {
-            Ok(state) => Arc::new(state),
+        self.last_sync_action_error = None;
+        let is_pair = matches!(operation, SyncOperation::Pair(..));
+        let refresh_history = is_pair || matches!(operation, SyncOperation::Rotate(..));
+        let same_target = is_pair && is_same_sync_target(&self.sync_config, &config);
+        if is_pair && !same_target {
+            self.sync_epoch = self.sync_epoch.wrapping_add(1);
+            if self.sync_timeline_state.is_loading() {
+                self.sync_timeline_state = SyncTimelineState::Uninitialized;
+            }
+        }
+        let op_epoch = self.sync_epoch;
+        let require_existing_manifest =
+            same_target && self.sync_config.enabled && config.vault_id.is_some();
+        let meta_vault_id = self.sync_meta.vault_id.clone();
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut clean_meta = LocalSyncMeta::default();
+        let captured = self.capture_sync_state(now, None).and_then(|before| {
+            let clean = (is_pair && meta_vault_id.is_some())
+                .then(|| self.capture_sync_state(now, Some(&mut clean_meta)))
+                .transpose()?;
+            Ok((Arc::new(before), clean.map(Arc::new)))
+        });
+        let has_callback = on_done.is_some();
+        let (before, clean_before) = match captured {
+            Ok(states) => states,
             Err(err) => {
-                self.report_sync_error(err, manual, window, cx);
+                self.report_sync_error(
+                    &err,
+                    is_pair,
+                    has_callback,
+                    manual,
+                    window.as_deref_mut(),
+                    cx,
+                );
+                if let (Some(done), Some(window)) = (on_done, window) {
+                    done(Err(err), window, cx);
+                }
                 return;
             }
         };
         let seq = self.local_mutation_seq;
-        let label = match &operation {
-            SyncOperation::Round => "云同步",
-            SyncOperation::Pair(..) => "保存并同步",
-            SyncOperation::Restore(..) => "恢复历史快照",
-            SyncOperation::Rotate(_) => "修改同步主密码",
-        };
         let rollback = matches!(
             operation,
             SyncOperation::Restore(_, RestoreMode::FullRollback)
@@ -1575,7 +1708,9 @@ impl MicaWorkspace {
             self.sync_http.clone(),
         );
         let previous_scopes = self.sync_config.scopes.clone();
+        let initial_auto_sync = self.sync_config.auto_sync;
         let local = before.clone();
+        let clean_local = clean_before.clone();
         let job = self.tokio_handle.spawn(async move {
             let round = SyncRound {
                 config: &config,
@@ -1590,9 +1725,16 @@ impl MicaWorkspace {
                     SyncCompletion::Round(engine::execute_sync_round(&round).await?)
                 }
                 SyncOperation::Pair(secret, password) => {
-                    let (bound, confirmed) =
-                        engine::setup_or_pair_vault(&round, &secret, &password, &previous_scopes)
-                            .await?;
+                    let (bound, confirmed) = engine::setup_or_pair_vault(
+                        &round,
+                        &secret,
+                        &password,
+                        &previous_scopes,
+                        meta_vault_id.as_deref(),
+                        clean_local.as_deref(),
+                        require_existing_manifest,
+                    )
+                    .await?;
                     return Ok((
                         bound,
                         SyncCompletion::Round(SyncRoundOutcome::Confirmed(confirmed)),
@@ -1601,7 +1743,7 @@ impl MicaWorkspace {
                 SyncOperation::Restore(source, mode) => {
                     SyncCompletion::Restore(engine::prepare_restore(&round, &source, mode).await?)
                 }
-                SyncOperation::Rotate(password) => {
+                SyncOperation::Rotate(password, _) => {
                     SyncCompletion::Round(SyncRoundOutcome::Confirmed(
                         engine::rotate_vault_master_password(&round, &password).await?,
                     ))
@@ -1613,25 +1755,39 @@ impl MicaWorkspace {
         cx.spawn(async move |weak, cx| {
             let result = job.await.map_err(engine::storage_error).and_then(|r| r);
             let _ = cx.update_window(handle, |_, window, cx| {
-                let _ = weak.update(cx, |ws, cx| {
+                let completion = weak.update(cx, |ws, cx| {
                     ws.sync_in_flight = false;
+                    if ws.sync_epoch != op_epoch {
+                        window.refresh();
+                        cx.notify();
+                        return Err(SyncError::Storage(
+                            "同步操作已取消，本机同步目标或启用状态已变更".into(),
+                        ));
+                    }
                     let rerun = std::mem::take(&mut ws.sync_queued_rerun);
                     let queued_manual = std::mem::take(&mut ws.sync_queued_manual);
                     let edited = ws.local_mutation_seq > seq;
                     let mut restored = false;
-                    let result = result.and_then(|(config, result)| {
+                    let result = result.and_then(|(mut config, result)| {
+                        if ws.sync_config.auto_sync != initial_auto_sync {
+                            config.auto_sync = ws.sync_config.auto_sync;
+                        }
                         let changed_config = ws.sync_config != config;
-                        let warning = match result {
+                        let mut warnings = Vec::new();
+                        match result {
                             SyncCompletion::Round(SyncRoundOutcome::UpToDate { revision }) => {
                                 ws.sync_status = SyncUiStatus::Idle {
                                     last_sync_ms: Some(chrono::Utc::now().timestamp_millis()),
                                     revision,
                                 };
-                                None
                             }
                             SyncCompletion::Round(SyncRoundOutcome::Confirmed(c)) => {
-                                ws.apply_sync_result(
-                                    &before,
+                                let clean = clean_before
+                                    .filter(|_| ws.sync_meta.vault_id != config.vault_id);
+                                let new_meta = clean.as_ref().map(|_| clean_meta);
+                                warnings.extend(ws.apply_sync_result(
+                                    clean.as_deref().unwrap_or(&before),
+                                    new_meta,
                                     edited,
                                     &config,
                                     &c.bundle.payload,
@@ -1641,13 +1797,16 @@ impl MicaWorkspace {
                                     false,
                                     window,
                                     cx,
-                                )?;
-                                c.prune_error
-                                    .map(|err| format!("同步已提交，历史清理失败：{err}"))
+                                )?);
+                                warnings.extend(
+                                    c.prune_error
+                                        .map(|err| format!("同步已提交，历史清理失败：{err}")),
+                                );
                             }
                             SyncCompletion::Restore(r) => {
-                                ws.apply_sync_result(
+                                warnings.extend(ws.apply_sync_result(
                                     &before,
+                                    None,
                                     edited,
                                     &config,
                                     &r.payload,
@@ -1657,33 +1816,45 @@ impl MicaWorkspace {
                                     rollback,
                                     window,
                                     cx,
-                                )?;
+                                )?);
                                 restored = true;
-                                r.cloud_error.map(|err| {
+                                warnings.extend(r.cloud_error.map(|err| {
                                     format!("历史快照已恢复到本机，等待下次同步上传：{err}")
-                                })
+                                }));
                             }
                         };
                         ws.sync_config = config;
                         if changed_config {
                             ws.start_sync_poll(false, cx);
                         }
-                        Ok(warning)
+                        Ok(warnings)
                     });
                     match result {
                         Err(err) => {
-                            ws.report_sync_error(err, manual || queued_manual, Some(window), cx)
+                            ws.report_sync_error(
+                                &err,
+                                is_pair,
+                                has_callback,
+                                manual || queued_manual,
+                                Some(window),
+                                cx,
+                            );
+                            window.refresh();
+                            return Err(err);
                         }
-                        Ok(warning) => {
-                            if let Some(message) = warning {
-                                if manual || queued_manual {
+                        Ok(warnings) => {
+                            ws.last_sync_action_error = None;
+                            if !warnings.is_empty() {
+                                let message = warnings.join("\n");
+                                ws.last_sync_action_error = Some(message.clone());
+                                if (manual || queued_manual) && !has_callback {
                                     window.push_notification(
                                         Notification::error(message.clone()),
                                         cx,
                                     );
                                 }
                                 ws.sync_status = SyncUiStatus::Error(message);
-                            } else if manual {
+                            } else if manual && !has_callback {
                                 let message = if restored {
                                     "历史快照已恢复到本机".into()
                                 } else {
@@ -1691,12 +1862,27 @@ impl MicaWorkspace {
                                 };
                                 window.push_notification(Notification::success(message), cx);
                             }
+                            if refresh_history {
+                                ws.sync_password_clear_seq =
+                                    ws.sync_password_clear_seq.wrapping_add(1);
+                                // A pending preview may still be using the previous vault or key.
+                                ws.sync_epoch = ws.sync_epoch.wrapping_add(1);
+                                ws.sync_timeline.clear();
+                                ws.sync_timeline_state = SyncTimelineState::Uninitialized;
+                                ws.refresh_sync_timeline(window, cx);
+                            }
                             if ws.sync_config.enabled
                                 && !(restored && matches!(ws.sync_status, SyncUiStatus::Error(_)))
                             {
                                 if edited {
-                                    ws.schedule_sync(queued_manual || restored, cx);
-                                } else if restored || rerun {
+                                    if ws.sync_config.auto_sync || queued_manual || restored {
+                                        ws.schedule_sync(queued_manual || restored, cx);
+                                    } else {
+                                        ws.sync_status = SyncUiStatus::PendingPush;
+                                    }
+                                } else if restored
+                                    || (rerun && (ws.sync_config.auto_sync || queued_manual))
+                                {
                                     ws.trigger_sync(restored || queued_manual, Some(window), cx);
                                 }
                             }
@@ -1704,7 +1890,15 @@ impl MicaWorkspace {
                     }
                     window.refresh();
                     cx.notify();
+                    Ok(ws.sync_meta.last_revision)
                 });
+                if let Some(done) = on_done {
+                    done(
+                        completion.map_err(engine::storage_error).and_then(|r| r),
+                        window,
+                        cx,
+                    );
+                }
             });
         })
         .detach();
@@ -1715,6 +1909,7 @@ impl MicaWorkspace {
     fn apply_sync_result(
         &mut self,
         before: &LocalSyncState,
+        mut new_vault_meta: Option<LocalSyncMeta>,
         edited: bool,
         config: &SyncConfig,
         target: &SyncVaultPayload,
@@ -1724,10 +1919,10 @@ impl MicaWorkspace {
         full_rollback: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<(), SyncError> {
+    ) -> Result<Option<String>, SyncError> {
         let now = chrono::Utc::now().timestamp_millis();
         let live = if edited {
-            &self.capture_sync_state(target.next_edit_time(now))?
+            &self.capture_sync_state(target.next_edit_time(now), new_vault_meta.as_mut())?
         } else {
             before
         };
@@ -1748,12 +1943,8 @@ impl MicaWorkspace {
             settings: self.settings.clone(),
             recent_host_ids: self.recent_host_ids.clone(),
         };
-        // Explicit initialization at an empty target starts a new vault and its own base.
-        let mut new_vault_meta = (self.sync_meta.vault_id.is_some()
-            && self.sync_meta.vault_id != config.vault_id)
-            .then(LocalSyncMeta::default);
         let meta = new_vault_meta.as_mut().unwrap_or(&mut self.sync_meta);
-        let snap = apply_merged_payload_to_local(
+        let (snap, cleanup_err) = apply_merged_payload_to_local(
             &self.store,
             &self.paths,
             self.credentials.as_ref(),
@@ -1803,7 +1994,7 @@ impl MicaWorkspace {
             SyncUiStatus::Disabled
         };
         cx.notify();
-        Ok(())
+        Ok(cleanup_err.map(|err| format!("{err:#}")))
     }
 
     pub(super) fn disable_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1811,7 +2002,9 @@ impl MicaWorkspace {
         config.enabled = false;
         match self.store.write_kv_json(KEY_SYNC_CONFIG, &config) {
             Ok(()) => {
+                self.sync_epoch = self.sync_epoch.wrapping_add(1);
                 self.sync_config = config;
+                self.last_sync_action_error = None;
                 self.sync_poll_task = None;
                 self.sync_debounce_task = None;
                 self.sync_queued_rerun = false;
@@ -1819,19 +2012,39 @@ impl MicaWorkspace {
                 self.sync_status = SyncUiStatus::Disabled;
                 self.sync_timeline
                     .retain(|i| matches!(i.source, SnapshotSource::LocalBackup { .. }));
+                match self.sync_timeline_state {
+                    SyncTimelineState::Warning(_) | SyncTimelineState::Error(_) => {
+                        self.sync_timeline_state = SyncTimelineState::Ready;
+                    }
+                    SyncTimelineState::Loading => {
+                        self.sync_timeline_state = SyncTimelineState::Uninitialized;
+                        self.refresh_sync_timeline(window, cx);
+                    }
+                    _ => {}
+                }
                 window.push_notification(Notification::success("已在此设备停用云同步"), cx);
             }
-            Err(err) => self.report_sync_error(engine::storage_error(err), true, Some(window), cx),
+            Err(err) => {
+                self.report_sync_error(
+                    &engine::storage_error(err),
+                    false,
+                    false,
+                    true,
+                    Some(window),
+                    cx,
+                )
+            }
         }
         window.refresh();
         cx.notify();
     }
 
     pub fn refresh_sync_timeline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.sync_timeline_loading {
+        if self.sync_timeline_state.is_loading() {
             return;
         }
-        self.sync_timeline_loading = true;
+        self.sync_timeline_state = SyncTimelineState::Loading;
+        let epoch = self.sync_epoch;
         let (config, paths, creds, http) = (
             self.sync_config.clone(),
             self.paths.clone(),
@@ -1848,37 +2061,45 @@ impl MicaWorkspace {
                         enabled: false,
                         ..config
                     };
-                    Ok((
-                        engine::load_snapshot_timeline(&local, creds.as_ref(), &paths, http)
-                            .await?,
-                        Some(err),
-                    ))
+                    engine::load_snapshot_timeline(&local, creds.as_ref(), &paths, http)
+                        .await
+                        .map(|items| {
+                            (
+                                items,
+                                SyncTimelineState::Warning(format!(
+                                    "已加载本机保护点，云端历史读取失败：{err}"
+                                )),
+                            )
+                        })
+                        .map_err(|local_err| {
+                            format!("云端历史读取失败：{err}；本机保护点读取失败：{local_err}")
+                        })
                 }
-                result => result.map(|items| (items, None)),
+                result => result
+                    .map(|items| (items, SyncTimelineState::Ready))
+                    .map_err(|err| err.to_string()),
             }
         });
         cx.spawn_in(window, async move |weak, cx| {
-            let result = job.await.map_err(engine::storage_error).and_then(|r| r);
+            let result = job.await.map_err(|err| err.to_string()).and_then(|r| r);
             let _ = weak.update_in(cx, |ws, window, cx| {
-                ws.sync_timeline_loading = false;
-                if ws.sync_config == requested {
-                    match result {
-                        Ok((items, warning)) => {
-                            ws.sync_timeline = items;
-                            if let Some(err) = warning {
-                                window.push_notification(
-                                    Notification::error(format!(
-                                        "已加载本机保护点，云端历史读取失败：{err}"
-                                    )),
-                                    cx,
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            window.push_notification(Notification::error(err.to_string()), cx)
-                        }
-                    }
+                if ws.sync_epoch != epoch || !is_same_sync_target(&ws.sync_config, &requested) {
+                    return;
                 }
+                ws.sync_timeline_state = match result {
+                    Ok((items, state)) => {
+                        ws.sync_timeline = items;
+                        if let SyncTimelineState::Warning(message) = &state {
+                            window.push_notification(Notification::error(message.clone()), cx);
+                        }
+                        state
+                    }
+                    Err(message) => {
+                        ws.sync_timeline.clear();
+                        window.push_notification(Notification::error(message.clone()), cx);
+                        SyncTimelineState::Error(message)
+                    }
+                };
                 window.refresh();
                 cx.notify();
             });
@@ -3664,12 +3885,19 @@ impl MicaWorkspace {
             "",
             window,
             cx,
-            move |name, _, cx| {
+            move |name, window, cx| {
                 ws.update(cx, |this, cx| {
-                    this.hosts
-                        .upsert(HostNode::new_folder(name, parent_id.clone()));
+                    let mut hosts = this.hosts.clone();
+                    hosts.upsert(HostNode::new_folder(name, parent_id.clone()));
+                    if let Err(err) = this.store.save_hosts(&hosts) {
+                        window.push_notification(
+                            Notification::error(format!("新建主机分组失败：{err:#}")),
+                            cx,
+                        );
+                        return;
+                    }
+                    this.hosts = hosts;
                     this.refresh_launcher_hosts();
-                    let _ = this.store.save_hosts(&this.hosts);
                     this.record_syncable_mutation(cx);
                 });
             },
@@ -3694,11 +3922,19 @@ impl MicaWorkspace {
             &cur_name,
             window,
             cx,
-            move |new_name, _, cx| {
+            move |new_name, window, cx| {
                 ws.update(cx, |this, cx| {
-                    if this.hosts.rename_node(&fid, new_name) {
+                    let mut hosts = this.hosts.clone();
+                    if hosts.rename_node(&fid, new_name) {
+                        if let Err(err) = this.store.save_hosts(&hosts) {
+                            window.push_notification(
+                                Notification::error(format!("重命名主机分组失败：{err:#}")),
+                                cx,
+                            );
+                            return;
+                        }
+                        this.hosts = hosts;
                         this.refresh_launcher_hosts();
-                        let _ = this.store.save_hosts(&this.hosts);
                         this.record_syncable_mutation(cx);
                     }
                 });
@@ -3773,9 +4009,14 @@ impl MicaWorkspace {
             );
             return false;
         }
-        self.hosts.upsert(node);
+        let mut hosts = self.hosts.clone();
+        hosts.upsert(node);
+        if let Err(err) = self.store.save_hosts(&hosts) {
+            window.push_notification(Notification::error(format!("保存主机失败：{err:#}")), cx);
+            return false;
+        }
+        self.hosts = hosts;
         self.refresh_launcher_hosts();
-        let _ = self.store.save_hosts(&self.hosts);
         self.record_syncable_mutation(cx);
         true
     }
@@ -3787,19 +4028,30 @@ impl MicaWorkspace {
         let Some(cfg) = orig.as_host().cloned() else {
             return;
         };
-        let copy_node = HostNode::new_host(
-            format!("{} (副本)", orig.name),
-            orig.parent_id.clone(),
-            cfg,
-        );
-        if let Ok(Some(sec)) = self.credentials.get_payload(&host_secret_key(host_id)) {
-            let _ = self
-                .credentials
-                .put_payload(&host_secret_key(&copy_node.id), &sec);
+        let copy_node =
+            HostNode::new_host(format!("{} (副本)", orig.name), orig.parent_id.clone(), cfg);
+        let copied = self
+            .credentials
+            .get_payload(&host_secret_key(host_id))
+            .and_then(|secrets| {
+                if let Some(secrets) = secrets {
+                    self.credentials
+                        .put_payload(&host_secret_key(&copy_node.id), &secrets)?;
+                }
+                Ok(())
+            });
+        if let Err(err) = copied {
+            tracing::error!(error = %err, "复制主机凭据失败");
+            return;
         }
-        self.hosts.upsert(copy_node);
+        let mut hosts = self.hosts.clone();
+        hosts.upsert(copy_node);
+        if let Err(err) = self.store.save_hosts(&hosts) {
+            tracing::error!(error = %err, "保存主机副本失败");
+            return;
+        }
+        self.hosts = hosts;
         self.refresh_launcher_hosts();
-        let _ = self.store.save_hosts(&self.hosts);
         self.record_syncable_mutation(cx);
     }
 
@@ -3855,19 +4107,32 @@ impl MicaWorkspace {
             "确认删除",
             window,
             cx,
-            move |_, cx| {
+            move |window, cx| {
                 ws.update(cx, |this, cx| {
+                    let mut hosts = this.hosts.clone();
+                    let mut removed_all = Vec::new();
                     for id in &host_ids {
-                        let removed = this.hosts.remove_cascade(id);
-                        for rid in &removed {
-                            let _ = this.credentials.delete(&host_secret_key(rid));
-                            this.recent_host_ids.retain(|x| x != rid);
+                        removed_all.extend(hosts.remove_cascade(id));
+                    }
+                    if let Err(err) = this.store.save_hosts(&hosts) {
+                        window.push_notification(
+                            Notification::error(format!("批量删除主机失败：{err:#}")),
+                            cx,
+                        );
+                        return;
+                    }
+                    this.hosts = hosts;
+                    for rid in &removed_all {
+                        if let Err(err) = this.credentials.delete(&host_secret_key(rid)) {
+                            tracing::error!(error = %err, "清理已删除主机的凭据失败");
                         }
+                        this.recent_host_ids.retain(|x| x != rid);
                     }
                     this.vault_host_selection.clear();
                     this.refresh_launcher_hosts();
-                    let _ = this.store.save_hosts(&this.hosts);
-                    let _ = this.store.save_recent_hosts(&this.recent_host_ids);
+                    if let Err(err) = this.store.save_recent_hosts(&this.recent_host_ids) {
+                        tracing::error!(error = %err, "保存最近主机列表失败");
+                    }
                     this.record_syncable_mutation(cx);
                 });
             },
@@ -3875,16 +4140,25 @@ impl MicaWorkspace {
     }
 
     pub fn delete_host_node(&mut self, node_id: &str, cx: &mut Context<Self>) {
-        let removed = self.hosts.remove_cascade(node_id);
+        let mut hosts = self.hosts.clone();
+        let removed = hosts.remove_cascade(node_id);
+        if let Err(err) = self.store.save_hosts(&hosts) {
+            tracing::error!(error = %err, "删除主机条目失败");
+            return;
+        }
+        self.hosts = hosts;
         for rid in &removed {
-            let _ = self.credentials.delete(&host_secret_key(rid));
+            if let Err(err) = self.credentials.delete(&host_secret_key(rid)) {
+                tracing::error!(error = %err, "清理已删除主机的凭据失败");
+            }
             self.recent_host_ids.retain(|id| id != rid);
         }
         let existing_ids: Vec<String> = self.hosts.hosts().into_iter().map(|h| h.id.clone()).collect();
         self.vault_host_selection.retain_existing(&existing_ids);
         self.refresh_launcher_hosts();
-        let _ = self.store.save_hosts(&self.hosts);
-        let _ = self.store.save_recent_hosts(&self.recent_host_ids);
+        if let Err(err) = self.store.save_recent_hosts(&self.recent_host_ids) {
+            tracing::error!(error = %err, "保存最近主机列表失败");
+        }
         self.record_syncable_mutation(cx);
     }
 
@@ -3976,16 +4250,24 @@ impl MicaWorkspace {
             return false;
         }
         let saved_id = entry.id.clone();
-        if let Some(ex) = self.keychain.iter_mut().find(|k| k.id == entry.id) {
+        let mut keychain = self.keychain.clone();
+        if let Some(ex) = keychain.iter_mut().find(|k| k.id == entry.id) {
             *ex = entry;
         } else {
-            self.keychain.push(entry);
+            keychain.push(entry);
         }
+        if let Err(err) = self.store.save_keychain(&keychain) {
+            window.push_notification(
+                Notification::error(format!("保存密钥条目失败：{err:#}")),
+                cx,
+            );
+            return false;
+        }
+        self.keychain = keychain;
         if self.selected_vault_identity_id.is_none() {
             self.selected_vault_identity_id = Some(saved_id);
         }
         self.refresh_launcher_hosts();
-        let _ = self.store.save_keychain(&self.keychain);
         self.record_syncable_mutation(cx);
         true
     }
@@ -4033,18 +4315,25 @@ impl MicaWorkspace {
     }
 
     pub fn delete_keychain(&mut self, keychain_id: &str, cx: &mut Context<Self>) {
-        self.keychain.retain(|k| k.id != keychain_id);
-        for item in &mut self.keychain {
+        let mut keychain = self.keychain.clone();
+        keychain.retain(|k| k.id != keychain_id);
+        for item in &mut keychain {
             if item.key_id.as_deref() == Some(keychain_id) {
                 item.key_id = None;
             }
         }
+        if let Err(err) = self.store.save_keychain(&keychain) {
+            tracing::error!(error = %err, "删除密钥条目失败");
+            return;
+        }
+        self.keychain = keychain;
         if self.selected_vault_identity_id.as_deref() == Some(keychain_id) {
             self.selected_vault_identity_id = self.keychain.first().map(|k| k.id.clone());
         }
-        let _ = self.credentials.delete(&keychain_secret_key(keychain_id));
+        if let Err(err) = self.credentials.delete(&keychain_secret_key(keychain_id)) {
+            tracing::error!(error = %err, "清理已删除密钥的凭据失败");
+        }
         self.refresh_launcher_hosts();
-        let _ = self.store.save_keychain(&self.keychain);
         self.record_syncable_mutation(cx);
     }
 
@@ -4268,9 +4557,10 @@ impl MicaWorkspace {
             let _ = cx.update_window(win_h, |_, window, cx| {
                 let _ = weak.update(cx, |ws, cx| {
                     if switch_host_auth && !succeeded_host_ids.is_empty() {
+                        let mut hosts = ws.hosts.clone();
                         let mut changed = false;
                         for hid in &succeeded_host_ids {
-                            if let Some(node) = ws.hosts.get(hid).cloned()
+                            if let Some(node) = hosts.get(hid).cloned()
                                 && let Some(mut hcfg) = node.as_host().cloned()
                             {
                                 // Preserve explicit username if set; if inherited from previous keychain, pin effective username
@@ -4284,17 +4574,24 @@ impl MicaWorkspace {
                                 };
                                 if node.as_host() == Some(&hcfg) { continue; }
                                 changed = true;
-                                ws.hosts.upsert(HostNode {
+                                hosts.upsert(HostNode {
                                     kind: crate::domain::HostNodeKind::Host(Box::new(hcfg)),
                                     ..node
                                 });
                             }
                         }
                         if changed {
-                            let _ = ws.store.save_hosts(&ws.hosts);
-                            ws.refresh_launcher_hosts();
-                            ws.record_syncable_mutation(cx);
-                            cx.notify();
+                            match ws.store.save_hosts(&hosts) {
+                                Ok(()) => {
+                                    ws.hosts = hosts;
+                                    ws.refresh_launcher_hosts();
+                                    ws.record_syncable_mutation(cx);
+                                    cx.notify();
+                                }
+                                Err(err) => {
+                                    errors.push(format!("保存本地主机认证配置失败：{err:#}"));
+                                }
+                            }
                         }
                     }
 
@@ -4335,12 +4632,17 @@ impl MicaWorkspace {
     }
 
     pub fn save_snippet(&mut self, item: SnippetItem, cx: &mut Context<Self>) {
-        if let Some(ex) = self.snippets.iter_mut().find(|s| s.id == item.id) {
+        let mut snippets = self.snippets.clone();
+        if let Some(ex) = snippets.iter_mut().find(|s| s.id == item.id) {
             *ex = item;
         } else {
-            self.snippets.push(item);
+            snippets.push(item);
         }
-        let _ = self.store.save_snippets(&self.snippets);
+        if let Err(err) = self.store.save_snippets(&snippets) {
+            tracing::error!(error = %err, "保存命令片段失败");
+            return;
+        }
+        self.snippets = snippets;
         self.snippets_initialized = true;
         self.record_syncable_mutation(cx);
     }
@@ -4363,8 +4665,13 @@ impl MicaWorkspace {
     }
 
     pub fn delete_snippet(&mut self, snippet_id: &str, cx: &mut Context<Self>) {
-        self.snippets.retain(|s| s.id != snippet_id);
-        let _ = self.store.save_snippets(&self.snippets);
+        let mut snippets = self.snippets.clone();
+        snippets.retain(|s| s.id != snippet_id);
+        if let Err(err) = self.store.save_snippets(&snippets) {
+            tracing::error!(error = %err, "删除命令片段失败");
+            return;
+        }
+        self.snippets = snippets;
         self.snippets_initialized = true;
         self.record_syncable_mutation(cx);
     }
@@ -6559,6 +6866,63 @@ mod tests {
                         head.head_bundle.payload.snippets["same-id"].value.command,
                         "edited during GET"
                     );
+                    handle
+                        .update(cx, |_, window, cx| {
+                            ws.update(cx, |ws, cx| {
+                                ws.trigger_sync(true, Some(window), cx);
+                                ws.set_sync_auto(false, window, cx);
+                                ws.save_snippet(snippet("manual-only", "pending"), cx);
+                            })
+                        })
+                        .unwrap();
+                    while ws.read_with(cx, |ws, _| ws.sync_in_flight) {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "manual sync did not finish"
+                        );
+                        cx.background_executor()
+                            .timer(Duration::from_millis(20))
+                            .await;
+                    }
+                    handle
+                        .update(cx, |_, window, cx| {
+                            ws.update(cx, |ws, cx| {
+                                assert_eq!(ws.sync_status, SyncUiStatus::PendingPush);
+                                assert!(
+                                    ws.sync_poll_task.is_none() && ws.sync_debounce_task.is_none()
+                                );
+                                assert!(
+                                    !ws.store
+                                        .read_kv_json::<SyncConfig>(KEY_SYNC_CONFIG)
+                                        .unwrap()
+                                        .unwrap()
+                                        .auto_sync
+                                );
+                                ws.trigger_sync(true, Some(window), cx);
+                                ws.disable_sync(window, cx);
+                            })
+                        })
+                        .unwrap();
+                    while ws.read_with(cx, |ws, _| ws.sync_in_flight) {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "obsolete sync did not finish"
+                        );
+                        cx.background_executor()
+                            .timer(Duration::from_millis(20))
+                            .await;
+                    }
+                    ws.update(cx, |ws, _| {
+                        assert_eq!(ws.sync_status, SyncUiStatus::Disabled);
+                        assert!(ws.last_sync_action_error.is_none());
+                        let saved = ws
+                            .store
+                            .read_kv_json::<SyncConfig>(KEY_SYNC_CONFIG)
+                            .unwrap()
+                            .unwrap();
+                        assert!(!saved.enabled);
+                        assert_eq!(saved.vault_id.as_deref(), Some(id));
+                    });
                     drop(server);
                     cx.update(|cx| cx.quit());
                 })
