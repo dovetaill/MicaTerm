@@ -40,8 +40,14 @@ use crate::sftp::{
     RemoteEntry, UploadConflictPolicy, format_mode_octal, parse_octal_mode,
     validate_single_remote_name,
 };
-use crate::ssh::{SshKeyAlgorithm, generate_ssh_keypair, inspect_private_key};
+use crate::ssh::{SshKeyAlgorithm, SshKeyPublicMeta, generate_ssh_keypair, inspect_private_key};
 use crate::storage::AppPaths;
+use crate::sync::{
+    engine::{self, RemoteProbeOutcome, RestoreMode},
+    git::{git_address_for_transport, is_ssh_address},
+    http_client::is_same_sync_target,
+    model::{SyncBackendSecret, SyncConfig, SyncError, SyncProviderKind, SyncScopeConfig},
+};
 use crate::syntax::SyntaxRegistry;
 use crate::terminal::{TerminalPalette, colors::rgb_to_hsla};
 use crate::ui::fonts::{TerminalFont, font_choices, installed_font_names};
@@ -51,11 +57,8 @@ use crate::ui::theme_catalog::{
     format_hex_rgb, relative_luminance,
 };
 use crate::ui::vscode_theme::{FetchedVsCodeExtension, parse_vscode_theme_source};
-use crate::ui::workspace::{MicaWorkspace, SyncTimelineState, SyncUiStatus};
-use crate::sync::{
-    engine::{self, RemoteProbeOutcome, RestoreMode},
-    http_client::is_same_sync_target,
-    model::{SyncBackendSecret, SyncConfig, SyncError, SyncProviderKind, SyncScopeConfig},
+use crate::ui::workspace::{
+    MicaWorkspace, SyncTimelineState, SyncUiStatus, spawn_ssh_host_key_prompt_bridge,
 };
 use zeroize::Zeroizing;
 
@@ -4587,24 +4590,29 @@ pub fn open_vscode_variants_dialog(
 }
 
 struct SavedProviderSecret {
-    provider: SyncProviderKind,
-    endpoint: String,
-    user: String,
-    secret: Zeroizing<String>,
+    config: SyncConfig,
+    secret: SyncBackendSecret,
 }
 
 impl SavedProviderSecret {
     fn load(ws: &MicaWorkspace) -> Result<Option<Self>, SyncError> {
-        let config = &ws.sync_config;
-        let cached = engine::cached_backend_secret(ws.credentials.as_ref())?;
-        Ok(cached.map(|mut value| Self {
-            provider: config.provider,
-            endpoint: config.endpoint.clone(),
-            user: config.username_or_access_key.clone(),
-            secret: Zeroizing::new(std::mem::take(&mut value.password_or_secret_key)),
-        }))
+        Ok(
+            engine::cached_backend_secret(ws.credentials.as_ref())?.map(|secret| Self {
+                config: ws.sync_config.clone(),
+                secret,
+            }),
+        )
+    }
+
+    fn matches(&self, mut draft: SyncConfig) -> bool {
+        // Selecting a branch or a vault subdirectory does not change who receives credentials.
+        draft.git_branch.clone_from(&self.config.git_branch);
+        draft.remote_prefix.clone_from(&self.config.remote_prefix);
+        is_same_sync_target(&self.config, &draft)
     }
 }
+
+const GIT_PREFIX_PLACEHOLDER: &str = "如 MicaTerm（留空存于仓库根目录）";
 
 pub struct SyncSettingsView {
     workspace: Entity<MicaWorkspace>,
@@ -4616,10 +4624,17 @@ pub struct SyncSettingsView {
     user: Entity<InputState>,
     secret: Entity<InputState>,
     password: Entity<InputState>,
+    branch: Entity<InputState>,
+    web_base: Entity<InputState>,
     draft_provider: SyncProviderKind,
     draft_path_style: bool,
     draft_scopes: SyncScopeConfig,
     saved_secret: Option<SavedProviderSecret>,
+    secret_edited: bool,
+    ssh_key_edited: bool,
+    draft_ssh_private_key: Option<Zeroizing<String>>,
+    draft_ssh_passphrase: Option<Zeroizing<String>>,
+    draft_ssh_key_meta: Option<Result<SshKeyPublicMeta, String>>,
     submitted_password: Option<Zeroizing<String>>,
     observed_clear_seq: u64,
     probe_seq: u64,
@@ -4649,24 +4664,43 @@ impl SyncSettingsView {
                 state
             })
         };
-        let view = Self {
+        let mut view = Self {
             device: input(&config.device_name, "本机设备名", false),
             endpoint: input(&config.endpoint, "https://…", false),
-            prefix: input(&config.remote_prefix, "MicaTerm", false),
+            prefix: input(
+                &config.remote_prefix,
+                if config.provider.is_git() {
+                    GIT_PREFIX_PLACEHOLDER
+                } else {
+                    "MicaTerm"
+                },
+                false,
+            ),
             region: input(&config.region, "服务商提供的地域标识", false),
             bucket: input(&config.bucket, "Bucket 名称", false),
             user: input(&config.username_or_access_key, "", false),
-            secret: input(
-                saved_secret.as_ref().map_or("", |s| s.secret.as_str()),
-                "",
-                true,
-            ),
+            secret: input("", "", true),
             password: input("", "", true),
+            branch: input(
+                config.git_branch.as_deref().unwrap_or_default(),
+                "留空自动跟随默认分支（如 main / master），受保护分支可填 mica-sync",
+                false,
+            ),
+            web_base: input(
+                config.git_web_base.as_deref().unwrap_or_default(),
+                "https://…",
+                false,
+            ),
             workspace,
             draft_provider: config.provider,
             draft_path_style: config.path_style,
             draft_scopes: config.scopes,
             saved_secret,
+            secret_edited: false,
+            ssh_key_edited: false,
+            draft_ssh_private_key: None,
+            draft_ssh_passphrase: None,
+            draft_ssh_key_meta: None,
             submitted_password: None,
             observed_clear_seq,
             probe_seq: 0,
@@ -4675,6 +4709,7 @@ impl SyncSettingsView {
             last_error_from_save: false,
             button_bounds: HashMap::new(),
         };
+        view.refresh_saved_credentials(window, cx);
         view.sync_password_placeholder(window, cx);
         for field in [
             &view.endpoint,
@@ -4683,10 +4718,17 @@ impl SyncSettingsView {
             &view.bucket,
             &view.user,
             &view.secret,
+            &view.branch,
+            &view.web_base,
         ] {
-            cx.subscribe_in(field, window, |this, _, event, window, cx| {
+            cx.subscribe_in(field, window, |this, field, event, window, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.invalidate_probe();
+                    if *field == this.secret {
+                        this.secret_edited = true;
+                    } else if *field != this.prefix && *field != this.branch {
+                        this.refresh_saved_credentials(window, cx);
+                    }
                     this.sync_password_placeholder(window, cx);
                     cx.notify();
                 }
@@ -4706,6 +4748,27 @@ impl SyncSettingsView {
                         None
                     }
                 };
+                if this.draft_provider == ws.sync_config.provider
+                    && this.branch.read(cx).value().trim().is_empty()
+                    && let Some(branch) = ws.sync_config.git_branch.clone()
+                {
+                    this.branch
+                        .update(cx, |s, cx| s.set_value(branch, window, cx));
+                }
+                if let Some(saved) = &this.saved_secret {
+                    if this.secret.read(cx).value().as_ref() == saved.secret.password_or_secret_key
+                    {
+                        this.secret_edited = false;
+                    }
+                    if this.draft_ssh_private_key.as_deref()
+                        == saved.secret.ssh_private_key_pem.as_ref()
+                        && this.draft_ssh_passphrase.as_deref()
+                            == saved.secret.ssh_passphrase.as_ref()
+                    {
+                        this.ssh_key_edited = false;
+                    }
+                }
+                this.refresh_saved_credentials(window, cx);
                 if let Some(submitted) = this.submitted_password.take()
                     && this.password.read(cx).value().as_ref() == submitted.as_str()
                 {
@@ -4735,6 +4798,8 @@ impl SyncSettingsView {
             "user" => &self.user,
             "secret" => &self.secret,
             "password" => &self.password,
+            "branch" => &self.branch,
+            "web_base" => &self.web_base,
             _ => return None,
         })
     }
@@ -4774,9 +4839,23 @@ impl SyncSettingsView {
         self.button_bounds.get(&id.into())?.get()
     }
 
-    fn values(&self, ws: &MicaWorkspace, cx: &App) -> (SyncConfig, SyncBackendSecret) {
+    #[doc(hidden)]
+    pub fn draft_ssh_public_key(&self) -> Option<&str> {
+        self.draft_ssh_key_meta
+            .as_ref()?
+            .as_ref()
+            .ok()
+            .map(|meta| meta.public_key_openssh.as_str())
+    }
+
+    fn draft_config(&self, ws: &MicaWorkspace, cx: &App) -> SyncConfig {
         let device = self.device.read(cx).value();
-        let mut config = SyncConfig {
+        let optional = |input: &Entity<InputState>| {
+            let value = input.read(cx).value();
+            let value = value.trim();
+            (!value.is_empty()).then(|| value.to_owned())
+        };
+        SyncConfig {
             vault_id: None,
             provider: self.draft_provider,
             path_style: self.draft_path_style,
@@ -4792,22 +4871,64 @@ impl SyncSettingsView {
             region: self.region.read(cx).value().trim().into(),
             bucket: self.bucket.read(cx).value().trim().into(),
             username_or_access_key: self.user.read(cx).value().trim().into(),
+            git_branch: optional(&self.branch),
+            git_web_base: optional(&self.web_base),
             ..ws.sync_config.clone()
-        };
-        if is_same_sync_target(&ws.sync_config, &config) {
-            config.vault_id.clone_from(&ws.sync_config.vault_id);
         }
-        (
-            config,
-            SyncBackendSecret {
-                password_or_secret_key: self.secret.read(cx).value().to_string(),
-            },
-        )
+    }
+
+    fn matching_saved_secret(&self, cx: &App) -> Option<&SyncBackendSecret> {
+        self.saved_secret
+            .as_ref()
+            .filter(|saved| saved.matches(self.draft_config(self.workspace.read(cx), cx)))
+            .map(|saved| &saved.secret)
+    }
+
+    fn refresh_saved_credentials(&mut self, window: &mut Window, cx: &mut App) {
+        let saved = self.matching_saved_secret(cx);
+        if !self.secret_edited {
+            let token = saved.map_or("", |s| s.password_or_secret_key.as_str());
+            if self.secret.read(cx).value().as_ref() != token {
+                self.secret
+                    .update(cx, |s, cx| s.set_value(token.to_owned(), window, cx));
+            }
+        }
+        if !self.ssh_key_edited {
+            let pem = saved.and_then(|s| s.ssh_private_key_pem.as_ref());
+            let pass = saved.and_then(|s| s.ssh_passphrase.as_ref());
+            if self.draft_ssh_private_key.as_deref() != pem
+                || self.draft_ssh_passphrase.as_deref() != pass
+            {
+                let meta = pem.map(|pem| {
+                    inspect_private_key(pem, pass.map(String::as_str)).map_err(|e| format!("{e:#}"))
+                });
+                let pass = pass.cloned().map(Zeroizing::new);
+                self.draft_ssh_private_key = pem.cloned().map(Zeroizing::new);
+                self.draft_ssh_passphrase = pass;
+                self.draft_ssh_key_meta = meta;
+            }
+        }
+    }
+
+    fn draft_secret(&self, cx: &App) -> SyncBackendSecret {
+        let same = self.saved_secret.is_none() || self.matching_saved_secret(cx).is_some();
+        let mut secret = SyncBackendSecret::default();
+        if self.secret_edited || same {
+            secret.password_or_secret_key = self.secret.read(cx).value().to_string();
+        }
+        if (self.ssh_key_edited || same)
+            && self.draft_provider.is_git()
+            && is_ssh_address(&self.endpoint.read(cx).value())
+        {
+            secret.ssh_private_key_pem = self.draft_ssh_private_key.as_deref().cloned();
+            secret.ssh_passphrase = self.draft_ssh_passphrase.as_deref().cloned();
+        }
+        secret
     }
 
     fn desired_password_placeholder(&self, ws: &MicaWorkspace, cx: &App) -> &'static str {
-        let (draft, _) = self.values(ws, cx);
-        if draft.vault_id.is_none() {
+        let draft = self.draft_config(ws, cx);
+        if ws.sync_config.vault_id.is_none() || !is_same_sync_target(&ws.sync_config, &draft) {
             "首次开启或接入已有金库必填"
         } else if !engine::has_cached_master_key(&ws.sync_config, ws.credentials.as_ref())
             || matches!(ws.sync_status, SyncUiStatus::Locked)
@@ -4844,17 +4965,10 @@ impl SyncSettingsView {
         self.draft_provider = kind;
         self.invalidate_probe();
         let saved = self.workspace.read(cx).sync_config.clone();
-        let (endpoint, user, secret) = if kind == saved.provider {
+        self.secret_edited = false;
+        self.ssh_key_edited = false;
+        let (endpoint, user, branch, web_base) = if kind == saved.provider {
             self.draft_path_style = saved.path_style;
-            let secret = self
-                .saved_secret
-                .as_ref()
-                .filter(|s| {
-                    s.provider == saved.provider
-                        && s.endpoint == saved.endpoint
-                        && s.user == saved.username_or_access_key
-                })
-                .map_or("", |s| s.secret.as_str());
             for (field, value) in [
                 (&self.prefix, saved.remote_prefix),
                 (&self.region, saved.region),
@@ -4862,17 +4976,86 @@ impl SyncSettingsView {
             ] {
                 field.update(cx, |s, cx| s.set_value(value, window, cx));
             }
-            (saved.endpoint, saved.username_or_access_key, secret)
+            (
+                saved.endpoint,
+                saved.username_or_access_key,
+                saved.git_branch,
+                saved.git_web_base,
+            )
         } else {
             self.draft_path_style = kind.default_path_style();
-            (kind.default_endpoint().to_owned(), String::new(), "")
+            (
+                kind.default_endpoint().to_owned(),
+                String::new(),
+                None,
+                None,
+            )
         };
+        self.prefix.update(cx, |s, cx| {
+            s.set_placeholder(
+                if kind.is_git() {
+                    GIT_PREFIX_PLACEHOLDER
+                } else {
+                    "MicaTerm"
+                },
+                window,
+                cx,
+            )
+        });
+        for (field, value) in [(&self.branch, branch), (&self.web_base, web_base)] {
+            field.update(cx, |s, cx| {
+                s.set_value(value.unwrap_or_default(), window, cx)
+            });
+        }
         self.endpoint
             .update(cx, |s, cx| s.set_value(endpoint, window, cx));
         self.user.update(cx, |s, cx| s.set_value(user, window, cx));
-        self.secret
-            .update(cx, |s, cx| s.set_value(secret.to_owned(), window, cx));
+        self.refresh_saved_credentials(window, cx);
         self.sync_password_placeholder(window, cx);
+        cx.notify();
+    }
+
+    fn select_git_transport(&mut self, ssh: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_probe();
+        match git_address_for_transport(self.draft_provider, &self.endpoint.read(cx).value(), ssh) {
+            Ok(address) => {
+                self.endpoint
+                    .update(cx, |s, cx| s.set_value(address, window, cx));
+                self.refresh_saved_credentials(window, cx);
+                self.sync_password_placeholder(window, cx);
+            }
+            Err(err) => self.probe_feedback = Some(Err(err.to_string())),
+        }
+        cx.notify();
+    }
+
+    fn set_ssh_key(
+        &mut self,
+        pem: Zeroizing<String>,
+        pass: Option<Zeroizing<String>>,
+        meta: SshKeyPublicMeta,
+    ) {
+        self.invalidate_probe();
+        self.ssh_key_edited = true;
+        self.draft_ssh_private_key = Some(pem);
+        self.draft_ssh_passphrase = pass;
+        self.draft_ssh_key_meta = Some(Ok(meta));
+    }
+
+    fn generate_ssh_key(&mut self, cx: &mut Context<Self>) {
+        match generate_ssh_keypair(SshKeyAlgorithm::Ed25519, "mica-term-git-sync", None) {
+            Ok(key) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(
+                    key.meta.public_key_openssh.clone(),
+                ));
+                self.set_ssh_key(key.private_key_openssh, None, key.meta);
+                self.probe_feedback = Some(Ok("已生成同步专用 Ed25519 密钥，公钥已复制到剪贴板，请添加到目标私有仓库后测试连接。".into()));
+            }
+            Err(err) => {
+                self.invalidate_probe();
+                self.probe_feedback = Some(Err(format!("生成同步专用密钥失败：{err:#}")));
+            }
+        }
         cx.notify();
     }
 
@@ -4884,11 +5067,24 @@ impl SyncSettingsView {
         cx.notify();
 
         let ws = self.workspace.read(cx);
-        let (config, secret) = self.values(ws, cx);
+        let config = self.draft_config(ws, cx);
+        let secret = self.draft_secret(cx);
         let http = ws.sync_http.clone();
-        let job = ws
-            .tokio_handle()
-            .spawn(async move { engine::probe_remote_target(&config, &secret, http).await });
+        let paths = ws.paths.clone();
+        let known_hosts = ws.known_hosts.clone();
+        let runtime = ws.tokio_handle();
+        let ssh_events = spawn_ssh_host_key_prompt_bridge(window.window_handle(), cx);
+        let job = runtime.spawn(async move {
+            engine::probe_remote_target_with_context(
+                &config,
+                &secret,
+                http,
+                Some(&paths),
+                Some(known_hosts),
+                Some(ssh_events),
+            )
+            .await
+        });
         cx.spawn_in(window, async move |weak, cx| {
             let result = job
                 .await
@@ -5091,6 +5287,10 @@ impl Render for SyncSettingsView {
             AliyunOss,
             QiniuKodo,
             GenericS3,
+            GitHub,
+            GitLab,
+            Gitee,
+            GenericGit,
         ];
         let providers = row().children(presets.into_iter().enumerate().map(|(ix, kind)| {
             let id = ("sync-provider", ix);
@@ -5109,6 +5309,7 @@ impl Render for SyncSettingsView {
             ("外观偏好与自定义主题", self.draft_scopes.settings_themes),
         ];
         let webdav = provider.is_webdav();
+        let s3 = provider.is_s3();
         let feedback = match &self.probe_feedback {
             Some(Ok(msg)) => Some(
                 hint(msg)
@@ -5127,19 +5328,181 @@ impl Render for SyncSettingsView {
         };
         let service = card("云存储服务与端到端加密配置")
             .child(providers)
-            .child(field_block("本机设备名", Input::new(&self.device), cx))
-            .when(!webdav, |el| el
-                .child(field_block("地域 Region", Input::new(&self.region), cx))
-                .child(field_block("存储桶 Bucket（腾讯 COS 请含 -APPID）", Input::new(&self.bucket), cx)))
-            .child(field_block(if webdav { "WebDAV 服务地址" } else { "自定义 Endpoint（选填，留空按地域自动生成）" }, Input::new(&self.endpoint), cx))
-            .child(field_block(if webdav { "同步子目录（如 MicaTerm）" } else { "同步目录前缀" }, Input::new(&self.prefix), cx))
-            .child(field_block(if webdav { "用户名 / 邮箱" } else { "AccessKey ID" }, Input::new(&self.user), cx))
-            .child(field_block(if webdav { "应用密码 / 访问密码" } else { "SecretAccessKey" }, Input::new(&self.secret).mask_toggle(), cx))
+            .child(field_block("本机设备名", Input::new(&self.device), cx));
+        let service = if provider.is_git() {
+            let ssh = is_ssh_address(&self.endpoint.read(cx).value());
+            let (username, token, ssh_hint) = match provider {
+                GitHub => (
+                    "用户名（选填，留空默认 x-access-token）",
+                    "Personal Access Token（Contents 读写 + Metadata 只读）",
+                    "将公钥添加为 GitHub 仓库的 Deploy Key，并勾选 Allow write access。",
+                ),
+                GitLab => (
+                    "用户名（选填，留空默认 oauth2）",
+                    "Access Token（需勾选 read_api 与 write_repository）",
+                    "将公钥添加为 GitLab 项目的 Deploy Key，并授予写入权限。",
+                ),
+                Gitee => (
+                    "个人空间地址名 login（必填）",
+                    "私人令牌（需勾选 projects 权限）",
+                    "Gitee 部署公钥（Deploy Key）只读，推送需将公钥添加到有写权限的个人账户。",
+                ),
+                GenericGit => (
+                    "Git 用户名（必填）",
+                    "访问令牌 / 密码",
+                    "请为同步专用公钥授予目标私有仓库的读写权限。",
+                ),
+                _ => unreachable!(),
+            };
+            let form = service
+                .child(field_block(
+                    "Git 仓库克隆地址",
+                    Input::new(&self.endpoint),
+                    cx,
+                ))
+                .child(
+                    row().children(
+                        [
+                            ("sync-git-https", "HTTPS 令牌地址", false),
+                            ("sync-git-ssh", "SSH 密钥地址", true),
+                        ]
+                        .into_iter()
+                        .map(|(id, label, mode)| {
+                            frame(id.into()).child(
+                                choice_button(id, ssh == mode, cx).label(label).on_click(
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.select_git_transport(mode, window, cx)
+                                    }),
+                                ),
+                            )
+                        }),
+                    ),
+                )
+                .child(field_block(
+                    "同步分支（选填）",
+                    Input::new(&self.branch),
+                    cx,
+                ))
+                .child(field_block(
+                    "仓库内子目录（选填）",
+                    Input::new(&self.prefix),
+                    cx,
+                ));
+            let form = if ssh {
+                let status = match &self.draft_ssh_key_meta {
+                    Some(Ok(meta)) => hint(&format!(
+                        "已配置 {} 私钥 · {}",
+                        meta.algorithm, meta.fingerprint_sha256
+                    )),
+                    Some(Err(err)) => error_banner_el(err.clone(), cx),
+                    None => hint("未配置同步专用 SSH 私钥"),
+                };
+                form.child(status)
+                    .child(
+                        row()
+                            .child(
+                                frame("sync-ssh-import".into()).child(
+                                    small_button("sync-ssh-import")
+                                        .label("粘贴 / 导入私钥…")
+                                        .on_click(cx.listener(|_, _, window, cx| {
+                                            open_sync_ssh_key_modal(cx.entity(), window, cx)
+                                        })),
+                                ),
+                            )
+                            .child(
+                                frame("sync-ssh-generate".into()).child(
+                                    small_button("sync-ssh-generate")
+                                        .label("一键生成同步专用密钥")
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.generate_ssh_key(cx)),
+                                        ),
+                                ),
+                            )
+                            .child(
+                                frame("sync-ssh-copy-pub".into()).child(
+                                    small_button("sync-ssh-copy-pub")
+                                        .label("复制公钥")
+                                        .disabled(!matches!(self.draft_ssh_key_meta, Some(Ok(_))))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(key) = this.draft_ssh_public_key() {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    key.to_owned(),
+                                                ));
+                                            }
+                                        })),
+                                ),
+                            ),
+                    )
+                    .child(hint(ssh_hint))
+                    .child(field_block(
+                        "托管平台只读 API 令牌（选填，企业内网 GitLab 校验私有性可用）",
+                        Input::new(&self.secret).mask_toggle(),
+                        cx,
+                    ))
+            } else {
+                form.child(field_block(username, Input::new(&self.user), cx))
+                    .child(field_block(
+                        token,
+                        Input::new(&self.secret).mask_toggle(),
+                        cx,
+                    ))
+            };
+            form.child(field_block("Git Web / API 根地址（自建子路径或非 22 端口选填）", Input::new(&self.web_base), cx))
+                .child(hint("必须使用私有（Private）仓库；测试连接与每次上传前均会自动校验并拦截公开或内部公开仓库。"))
+        } else {
+            service
+                .when(s3, |el| {
+                    el.child(field_block("地域 Region", Input::new(&self.region), cx))
+                        .child(field_block(
+                            "存储桶 Bucket（腾讯 COS 请含 -APPID）",
+                            Input::new(&self.bucket),
+                            cx,
+                        ))
+                })
+                .child(field_block(
+                    if webdav {
+                        "WebDAV 服务地址"
+                    } else {
+                        "自定义 Endpoint（选填，留空按地域自动生成）"
+                    },
+                    Input::new(&self.endpoint),
+                    cx,
+                ))
+                .child(field_block(
+                    if webdav {
+                        "同步子目录（如 MicaTerm）"
+                    } else {
+                        "同步目录前缀"
+                    },
+                    Input::new(&self.prefix),
+                    cx,
+                ))
+                .child(field_block(
+                    if webdav {
+                        "用户名 / 邮箱"
+                    } else {
+                        "AccessKey ID"
+                    },
+                    Input::new(&self.user),
+                    cx,
+                ))
+                .child(field_block(
+                    if webdav {
+                        "应用密码 / 访问密码"
+                    } else {
+                        "SecretAccessKey"
+                    },
+                    Input::new(&self.secret).mask_toggle(),
+                    cx,
+                ))
+        };
+        let service = service
             .when(provider == GenericS3, |el| el.child(h_flex().child(frame("sync-path-style".into()).child(
                 Switch::new("sync-path-style").label("使用 Path-Style 寻址（MinIO 等自建服务开启）")
                     .checked(self.draft_path_style).on_change(cx.listener(|this, v, window, cx| {
                         this.draft_path_style = *v;
                         this.invalidate_probe();
+                        this.refresh_saved_credentials(window, cx);
                         this.sync_password_placeholder(window, cx);
                         cx.notify();
                     })),
@@ -5175,7 +5538,8 @@ impl Render for SyncSettingsView {
                         .disabled(busy).on_click(cx.listener(|this, _, window, cx| {
                             this.invalidate_probe();
                             this.last_error_from_save = true;
-                            let (config, secret) = this.values(this.workspace.read(cx), cx);
+                            let config = this.draft_config(this.workspace.read(cx), cx);
+                            let secret = this.draft_secret(cx);
                             let password = Zeroizing::new(this.password.read(cx).value().to_string());
                             this.submitted_password = (!password.is_empty()).then(|| password.clone());
                             this.workspace.update(cx, |ws, cx| ws.pair_sync(config, secret, password, window, cx));
@@ -5237,6 +5601,127 @@ impl Render for SyncSettingsView {
             .child(service)
             .child(history)
     }
+}
+
+fn open_sync_ssh_key_modal(view: Entity<SyncSettingsView>, window: &mut Window, cx: &mut App) {
+    let pem = cx.new(|cx| TextareaState::new(window, cx).placeholder("粘贴 OpenSSH / PEM 私钥"));
+    let pass = cx.new(|cx| InputState::new(window, cx).masked(true));
+    let error = Rc::new(RefCell::new(None::<String>));
+    let [cancel, ok] = dialog_button_slots(
+        ["sync-ssh-import-cancel".into(), "sync-ssh-import-ok".into()],
+        window,
+        cx,
+    );
+    let focus = Cell::new(true);
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if focus.replace(false) {
+            pem.focus_handle(cx).focus(window, cx);
+        }
+        let (file_input, file_error) = (pem.clone(), error.clone());
+        let (pem, pass, save_error, view) =
+            (pem.clone(), pass.clone(), error.clone(), view.clone());
+        let file_button = small_button("sync-ssh-import-file")
+            .label("从文件读取…")
+            .on_click(move |_, window, cx| {
+                let picker = cx.prompt_for_paths(PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some("选择本机 SSH 私钥文件".into()),
+                });
+                let read = cx.background_executor().spawn(async move {
+                    let path = picker.await??.and_then(|paths| paths.into_iter().next());
+                    path.map(std::fs::read_to_string)
+                        .transpose()
+                        .map_err(anyhow::Error::from)
+                });
+                let input = file_input.clone();
+                let error = file_error.clone();
+                window
+                    .spawn(cx, async move |cx| {
+                        let result = read.await;
+                        let _ = cx.update(|window, cx| {
+                            match result {
+                                Ok(Some(contents)) => {
+                                    input.update(cx, |s, cx| s.set_value(contents, window, cx));
+                                    *error.borrow_mut() = None;
+                                }
+                                Ok(None) => return,
+                                Err(err) => {
+                                    *error.borrow_mut() =
+                                        Some(format!("读取 SSH 私钥文件失败：{err:#}"))
+                                }
+                            }
+                            window.refresh();
+                        });
+                    })
+                    .detach();
+            });
+        modal_shell(dialog, cx)
+            .on_ok(|_, _, _| false)
+            .title("导入同步专用 SSH 私钥")
+            .w(px(480.))
+            .child(
+                dialog_body()
+                    .children(
+                        error
+                            .borrow()
+                            .as_ref()
+                            .map(|msg| error_banner_el(msg.clone(), cx)),
+                    )
+                    .child(field_block(
+                        "私钥内容（OpenSSH / PEM）",
+                        Textarea::new(&pem).h(px(116.)),
+                        cx,
+                    ))
+                    .child(file_button)
+                    .child(field_block(
+                        "私钥密码短语（选填）",
+                        Input::new(&pass).mask_toggle(),
+                        cx,
+                    )),
+            )
+            .footer(
+                modal_footer(cx)
+                    .child(
+                        bounds_frame(&cancel).child(
+                            footer_button("sync-ssh-import-cancel")
+                                .label("取消")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        ),
+                    )
+                    .child(
+                        bounds_frame(&ok).child(
+                            footer_button("sync-ssh-import-ok")
+                                .primary()
+                                .label("确认使用此私钥")
+                                .on_click(move |_, window, cx| {
+                                    let pem = Zeroizing::new(pem.read(cx).value().to_string());
+                                    let pass = pass.read(cx).value();
+                                    let pass = (!pass.is_empty())
+                                        .then(|| Zeroizing::new(pass.to_string()));
+                                    match inspect_private_key(
+                                        &pem,
+                                        pass.as_ref().map(|p| p.as_str()),
+                                    ) {
+                                        Ok(meta) => {
+                                            view.update(cx, |v, cx| {
+                                                v.set_ssh_key(pem, pass, meta);
+                                                cx.notify();
+                                            });
+                                            window.close_dialog(cx);
+                                        }
+                                        Err(err) => {
+                                            *save_error.borrow_mut() =
+                                                Some(format!("请检查私钥格式或密码短语：{err:#}"));
+                                            window.refresh();
+                                        }
+                                    }
+                                }),
+                        ),
+                    ),
+            )
+    });
 }
 
 fn open_rotate_sync_password(workspace: Entity<MicaWorkspace>, window: &mut Window, cx: &mut App) {

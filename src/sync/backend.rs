@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use bytes::Bytes;
@@ -8,12 +9,19 @@ use chrono::{NaiveDateTime, Utc};
 use http::{HeaderName, HeaderValue, header};
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
+use tokio::sync::mpsc;
+
+use crate::{
+    ssh::{KnownHostsStore, SshSessionEvent},
+    storage::AppPaths,
+};
 
 use super::{
     crypto::{
         KdfParams, SyncSubkeys, open_snapshot_bundle, seal_snapshot_bundle, sign_manifest,
         verify_manifest,
     },
+    git::{GitBackend, PinnedGitTree},
     http_client::{HttpFailure, NormalizedSyncTarget, SyncHttpClient},
     merge::merge_vault_payloads,
     model::{
@@ -52,9 +60,14 @@ pub struct RemoteObjectMeta {
     pub etag: Option<String>,
 }
 
-pub enum SyncRemoteClient {
+pub enum ObjectBackend {
     WebDav(WebDavBackend),
     S3(S3Backend),
+}
+
+pub enum SyncRemoteClient {
+    Objects(ObjectBackend),
+    Git(Box<GitBackend>),
 }
 
 pub fn build_sync_client(
@@ -62,6 +75,31 @@ pub fn build_sync_client(
     secret: &SyncBackendSecret,
     http: SyncHttpClient,
 ) -> Result<SyncRemoteClient, SyncError> {
+    build_sync_client_with_context(config, secret, http, None, None, None)
+}
+
+pub fn build_sync_client_with_context(
+    config: &SyncConfig,
+    secret: &SyncBackendSecret,
+    http: SyncHttpClient,
+    paths: Option<&AppPaths>,
+    known_hosts: Option<KnownHostsStore>,
+    ssh_events: Option<mpsc::UnboundedSender<SshSessionEvent>>,
+) -> Result<SyncRemoteClient, SyncError> {
+    if config.provider.is_git() {
+        let known_hosts = match known_hosts {
+            Some(store) => Some(store),
+            None => paths.map(|p| KnownHostsStore::new(&p.known_hosts_path)),
+        };
+        return Ok(SyncRemoteClient::Git(Box::new(GitBackend::new(
+            config,
+            secret,
+            http,
+            paths.map(|p| p.sync_dir.join("git_cache")).as_deref(),
+            known_hosts,
+            ssh_events,
+        )?)));
+    }
     let target = NormalizedSyncTarget::new(config)?;
     let user = &config.username_or_access_key;
     let password = &secret.password_or_secret_key;
@@ -76,21 +114,21 @@ pub fn build_sync_client(
                 "填写 WebDAV 访问密码时请一并填写用户名".into(),
             ));
         }
-        provider if !provider.is_webdav() && (user.trim().is_empty() || password.is_empty()) => {
+        provider if provider.is_s3() && (user.trim().is_empty() || password.is_empty()) => {
             return Err(SyncError::AuthFailed(
                 "请填写对象存储 AccessKey ID 与 SecretAccessKey".into(),
             ));
         }
         _ => {}
     }
-    Ok(if config.provider.is_webdav() {
-        SyncRemoteClient::WebDav(WebDavBackend::new(target, http, user, password))
+    Ok(SyncRemoteClient::Objects(if config.provider.is_webdav() {
+        ObjectBackend::WebDav(WebDavBackend::new(target, http, user, password))
     } else {
-        SyncRemoteClient::S3(S3Backend::new(target, http, user, password))
-    })
+        ObjectBackend::S3(S3Backend::new(target, http, user, password))
+    }))
 }
 
-impl SyncRemoteClient {
+impl ObjectBackend {
     pub async fn ensure_ready(&self) -> Result<(), SyncError> {
         match self {
             Self::WebDav(b) => b.ensure_ready().await,
@@ -143,15 +181,7 @@ impl SyncRemoteClient {
         }
     }
 
-    async fn put_manifest(
-        &self,
-        manifest: &RemoteManifest,
-        condition: &PutCondition,
-    ) -> Result<(), SyncError> {
-        let body = Bytes::from(
-            serde_json::to_vec(manifest)
-                .map_err(|e| SyncError::Storage(format!("序列化同步清单失败：{e}")))?,
-        );
+    async fn put_manifest(&self, body: Bytes, condition: &PutCondition) -> Result<(), SyncError> {
         match self.try_put(MANIFEST, body.clone(), condition).await {
             Ok(_) => Ok(()),
             Err(HttpFailure::UnsupportedCondition(_)) if *condition != PutCondition::Any => {
@@ -163,10 +193,157 @@ impl SyncRemoteClient {
     }
 }
 
-const MANIFEST: &str = "manifest.json";
-const SNAPSHOTS: &str = "snapshots/";
+pub(super) const MANIFEST: &str = "manifest.json";
+pub(super) const SNAPSHOTS: &str = "snapshots/";
 const RECENT_LIMIT: usize = 128;
 const MAX_RETRIES: usize = 3;
+
+pub(super) enum PublishView<'a> {
+    Objects(&'a ObjectBackend),
+    Git {
+        git: &'a GitBackend,
+        pinned: Arc<PinnedGitTree>,
+        staged: BTreeMap<String, Bytes>,
+    },
+}
+
+impl SyncRemoteClient {
+    pub(super) async fn ready_view(&self) -> Result<PublishView<'_>, SyncError> {
+        match self {
+            Self::Objects(objects) => {
+                objects.ensure_ready().await?;
+                Ok(PublishView::Objects(objects))
+            }
+            Self::Git(git) => Ok(PublishView::git(git, Arc::new(git.ensure_ready().await?))),
+        }
+    }
+
+    pub(super) async fn view(
+        &self,
+        pinned: Option<&Arc<PinnedGitTree>>,
+    ) -> Result<PublishView<'_>, SyncError> {
+        match self {
+            Self::Objects(objects) => Ok(PublishView::Objects(objects)),
+            Self::Git(git) => {
+                let pinned = match pinned {
+                    Some(tree) => tree.clone(),
+                    None => Arc::new(git.fetch_pinned_tree().await?),
+                };
+                Ok(PublishView::git(git, pinned))
+            }
+        }
+    }
+
+    pub async fn ensure_ready(&self) -> Result<(), SyncError> {
+        self.ready_view().await?;
+        Ok(())
+    }
+
+    pub async fn get_object(
+        &self,
+        path: &str,
+    ) -> Result<Option<(Bytes, Option<String>)>, SyncError> {
+        self.view(None).await?.get(path).await
+    }
+
+    pub async fn list_objects(&self, prefix: &str) -> Result<Vec<RemoteObjectMeta>, SyncError> {
+        self.view(None).await?.list(prefix).await
+    }
+
+    fn objects(&self) -> Result<&ObjectBackend, SyncError> {
+        match self {
+            Self::Objects(objects) => Ok(objects),
+            Self::Git(_) => Err(SyncError::Storage(
+                "Git 同步文件必须在同一笔提交中写入或删除".into(),
+            )),
+        }
+    }
+
+    pub async fn put_object(
+        &self,
+        path: &str,
+        body: Bytes,
+        cond: PutCondition,
+    ) -> Result<Option<String>, SyncError> {
+        self.objects()?.put_object(path, body, cond).await
+    }
+
+    pub async fn delete_object(&self, path: &str) -> Result<(), SyncError> {
+        self.objects()?.delete_object(path).await
+    }
+}
+
+impl<'a> PublishView<'a> {
+    fn git(git: &'a GitBackend, pinned: Arc<PinnedGitTree>) -> Self {
+        Self::Git {
+            git,
+            pinned,
+            staged: BTreeMap::new(),
+        }
+    }
+
+    pub(super) fn git_pinned(&self) -> Option<&Arc<PinnedGitTree>> {
+        match self {
+            Self::Objects(_) => None,
+            Self::Git { pinned, .. } => Some(pinned),
+        }
+    }
+
+    async fn stage_snapshot(&mut self, snapshot: &Snapshot) -> Result<(), SyncError> {
+        match self {
+            Self::Objects(objects) => {
+                objects
+                    .put_object(&snapshot.path, snapshot.bytes.clone(), PutCondition::Any)
+                    .await?;
+            }
+            Self::Git { staged, .. } => {
+                staged.insert(snapshot.path.clone(), snapshot.bytes.clone());
+            }
+        }
+        Ok(())
+    }
+
+    async fn get(&self, path: &str) -> Result<Option<(Bytes, Option<String>)>, SyncError> {
+        if let Self::Git { staged, .. } = self
+            && let Some(bytes) = staged.get(path)
+        {
+            return Ok(Some((bytes.clone(), None)));
+        }
+        self.get_published(path).await
+    }
+
+    async fn get_published(
+        &self,
+        path: &str,
+    ) -> Result<Option<(Bytes, Option<String>)>, SyncError> {
+        match self {
+            Self::Objects(objects) => objects.get_object(path).await,
+            Self::Git { pinned, .. } => Ok(pinned
+                .managed_files
+                .get(path)
+                .map(|(bytes, _)| (bytes.clone(), None))),
+        }
+    }
+
+    async fn list(&self, prefix: &str) -> Result<Vec<RemoteObjectMeta>, SyncError> {
+        match self {
+            Self::Objects(objects) => objects.list_objects(prefix).await,
+            Self::Git { pinned, staged, .. } => Ok(pinned
+                .managed_files
+                .iter()
+                .filter(|(path, _)| !staged.contains_key(*path))
+                .map(|(path, (bytes, _))| (path, bytes))
+                .chain(staged)
+                .filter(|(path, _)| path.starts_with(prefix))
+                .map(|(path, bytes)| RemoteObjectMeta {
+                    rel_path: path.clone(),
+                    size: bytes.len() as u64,
+                    etag: None,
+                })
+                .collect()),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RemoteHeadState {
@@ -174,6 +351,7 @@ pub struct RemoteHeadState {
     pub manifest_etag: Option<String>,
     pub head_bundle: SyncSnapshotBundle,
     pub raw_head_bytes: Bytes,
+    pub(crate) git_pinned: Option<Arc<PinnedGitTree>>,
 }
 
 #[derive(Debug)]
@@ -186,12 +364,93 @@ pub struct PublishedCommit {
 pub async fn fetch_unverified_manifest(
     backend: &SyncRemoteClient,
 ) -> Result<Option<(RemoteManifest, Option<String>)>, SyncError> {
-    let Some((bytes, etag)) = backend.get_object(MANIFEST).await? else {
-        return Ok(None);
-    };
-    let manifest: RemoteManifest =
-        serde_json::from_slice(&bytes).map_err(|_| SyncError::ManifestTampered)?;
-    Ok(Some((manifest, etag)))
+    backend.view(None).await?.manifest().await
+}
+
+impl PublishView<'_> {
+    pub(super) async fn manifest(
+        &self,
+    ) -> Result<Option<(RemoteManifest, Option<String>)>, SyncError> {
+        let Some((bytes, etag)) = self.get_published(MANIFEST).await? else {
+            return Ok(None);
+        };
+        let manifest: RemoteManifest =
+            serde_json::from_slice(&bytes).map_err(|_| SyncError::ManifestTampered)?;
+        Ok(Some((manifest, etag)))
+    }
+
+    pub(super) async fn verified_manifest(
+        &self,
+        keys: &SyncSubkeys,
+        expected: Option<&str>,
+    ) -> Result<Option<(RemoteManifest, Option<String>)>, SyncError> {
+        let Some((manifest, etag)) = self.manifest().await? else {
+            return Ok(None);
+        };
+        if let Some(local) = expected
+            && manifest.vault_id != local
+        {
+            return Err(SyncError::VaultMismatch {
+                local_vault_id: local.into(),
+                remote_vault_id: manifest.vault_id,
+            });
+        }
+        verify_manifest(&manifest, keys)?;
+        Ok(Some((manifest, etag)))
+    }
+
+    async fn bytes(&self, path: &str) -> Result<Bytes, SyncError> {
+        self.get(path)
+            .await?
+            .map(|(bytes, _)| bytes)
+            .ok_or_else(|| SyncError::NotFound(format!("快照 {path}")))
+    }
+
+    pub(super) async fn open_verified_head(
+        &self,
+        keys: &SyncSubkeys,
+        manifest: RemoteManifest,
+        manifest_etag: Option<String>,
+    ) -> Result<RemoteHeadState, SyncError> {
+        let (raw_head_bytes, _) = self
+            .get_published(&manifest.head_snapshot_key)
+            .await?
+            .ok_or_else(|| SyncError::NotFound(format!("快照 {}", manifest.head_snapshot_key)))?;
+        if !hex::encode(Sha256::digest(&raw_head_bytes))
+            .eq_ignore_ascii_case(&manifest.head_sha256_hex)
+        {
+            return Err(SyncError::CorruptedSnapshot(
+                "快照 SHA-256 与已签名的清单不一致".into(),
+            ));
+        }
+        let head_bundle = open_snapshot_bundle(
+            &raw_head_bytes,
+            keys,
+            &manifest.vault_id,
+            Some(&manifest.head_commit_id),
+        )?;
+        Ok(RemoteHeadState {
+            manifest,
+            manifest_etag,
+            head_bundle,
+            raw_head_bytes,
+            git_pinned: self.git_pinned().cloned(),
+        })
+    }
+
+    pub(super) async fn remote_head(
+        &self,
+        subkeys: &SyncSubkeys,
+        expected_vault_id: Option<&str>,
+    ) -> Result<Option<RemoteHeadState>, SyncError> {
+        let Some((manifest, etag)) = self.verified_manifest(subkeys, expected_vault_id).await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.open_verified_head(subkeys, manifest, etag).await?,
+        ))
+    }
 }
 
 pub async fn fetch_verified_manifest(
@@ -199,27 +458,11 @@ pub async fn fetch_verified_manifest(
     keys: &SyncSubkeys,
     expected: Option<&str>,
 ) -> Result<Option<(RemoteManifest, Option<String>)>, SyncError> {
-    let Some((manifest, etag)) = fetch_unverified_manifest(backend).await? else {
-        return Ok(None);
-    };
-    if let Some(local) = expected
-        && manifest.vault_id != local
-    {
-        return Err(SyncError::VaultMismatch {
-            local_vault_id: local.into(),
-            remote_vault_id: manifest.vault_id,
-        });
-    }
-    verify_manifest(&manifest, keys)?;
-    Ok(Some((manifest, etag)))
-}
-
-async fn object_bytes(backend: &SyncRemoteClient, path: &str) -> Result<Bytes, SyncError> {
     backend
-        .get_object(path)
+        .view(None)
         .await?
-        .map(|(bytes, _)| bytes)
-        .ok_or_else(|| SyncError::NotFound(format!("快照 {path}")))
+        .verified_manifest(keys, expected)
+        .await
 }
 
 pub async fn open_verified_head(
@@ -228,25 +471,11 @@ pub async fn open_verified_head(
     manifest: RemoteManifest,
     manifest_etag: Option<String>,
 ) -> Result<RemoteHeadState, SyncError> {
-    let raw_head_bytes = object_bytes(backend, &manifest.head_snapshot_key).await?;
-    if !hex::encode(Sha256::digest(&raw_head_bytes)).eq_ignore_ascii_case(&manifest.head_sha256_hex)
-    {
-        return Err(SyncError::CorruptedSnapshot(
-            "快照 SHA-256 与已签名的清单不一致".into(),
-        ));
-    }
-    let head_bundle = open_snapshot_bundle(
-        &raw_head_bytes,
-        keys,
-        &manifest.vault_id,
-        Some(&manifest.head_commit_id),
-    )?;
-    Ok(RemoteHeadState {
-        manifest,
-        manifest_etag,
-        head_bundle,
-        raw_head_bytes,
-    })
+    backend
+        .view(None)
+        .await?
+        .open_verified_head(keys, manifest, manifest_etag)
+        .await
 }
 
 pub async fn fetch_remote_head(
@@ -254,14 +483,11 @@ pub async fn fetch_remote_head(
     subkeys: &SyncSubkeys,
     expected_vault_id: Option<&str>,
 ) -> Result<Option<RemoteHeadState>, SyncError> {
-    let Some((manifest, etag)) =
-        fetch_verified_manifest(backend, subkeys, expected_vault_id).await?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(
-        open_verified_head(backend, subkeys, manifest, etag).await?,
-    ))
+    backend
+        .view(None)
+        .await?
+        .remote_head(subkeys, expected_vault_id)
+        .await
 }
 
 struct Snapshot {
@@ -281,7 +507,7 @@ impl Snapshot {
             "{SNAPSHOTS}{}-r{:06}-{}.mica.enc",
             now.format("%Y%m%dT%H%M%SZ"),
             bundle.revision,
-            &bundle.commit_id
+            bundle.commit_id
         );
         let bytes = Bytes::from(seal_snapshot_bundle(&bundle, keys)?);
         Ok(Self {
@@ -291,20 +517,28 @@ impl Snapshot {
         })
     }
 
-    async fn upload(&self, backend: &SyncRemoteClient) -> Result<(), SyncError> {
-        backend
-            .put_object(&self.path, self.bytes.clone(), PutCondition::Any)
-            .await?;
-        Ok(())
+    fn into_head(
+        self,
+        manifest: RemoteManifest,
+        manifest_etag: Option<String>,
+        git_pinned: Option<Arc<PinnedGitTree>>,
+    ) -> RemoteHeadState {
+        RemoteHeadState {
+            manifest,
+            manifest_etag,
+            git_pinned,
+            head_bundle: self.bundle,
+            raw_head_bytes: self.bytes,
+        }
     }
 
     async fn read(
-        backend: &SyncRemoteClient,
+        view: &PublishView<'_>,
         keys: &SyncSubkeys,
         vault: &str,
         path: &str,
     ) -> Result<Self, SyncError> {
-        let bytes = object_bytes(backend, path).await?;
+        let bytes = view.bytes(path).await?;
         let bundle = open_snapshot_bundle(&bytes, keys, vault, None)?;
         Ok(Self {
             path: path.into(),
@@ -333,7 +567,7 @@ fn snapshot_name(path: &str) -> Option<(i64, u64, &str)> {
     ))
 }
 
-fn is_snapshot(path: &str) -> bool {
+pub(super) fn is_snapshot(path: &str) -> bool {
     path.strip_prefix(SNAPSHOTS)
         .is_some_and(|s| !s.contains('/') && s.ends_with(".mica.enc"))
 }
@@ -414,7 +648,7 @@ impl CommitGraph {
 
     async fn index<'a>(
         &mut self,
-        backend: &SyncRemoteClient,
+        view: &PublishView<'_>,
         keys: &SyncSubkeys,
         vault: &str,
         paths: impl Iterator<Item = &'a str>,
@@ -422,7 +656,7 @@ impl CommitGraph {
         let mut last = None;
         for path in paths {
             if !self.paths.contains_key(path) && !self.foreign_or_corrupted.contains(path) {
-                match Snapshot::read(backend, keys, vault, path).await {
+                match Snapshot::read(view, keys, vault, path).await {
                     Ok(snapshot) => {
                         self.insert(&snapshot.path, &snapshot.bundle);
                         last = Some(snapshot);
@@ -477,7 +711,7 @@ fn next_revision(revision: u64) -> Result<u64, SyncError> {
 // choosing branch tips or a three-way base, so old snapshots cannot resurrect deleted records.
 #[allow(clippy::too_many_arguments)]
 async fn merge_branches(
-    backend: &SyncRemoteClient,
+    view: &mut PublishView<'_>,
     keys: &SyncSubkeys,
     graph: &mut CommitGraph,
     recent: &mut Vec<String>,
@@ -493,7 +727,7 @@ async fn merge_branches(
         return Ok(current);
     }
     let mut cached = graph
-        .index(backend, keys, &vault, paths.iter().copied())
+        .index(view, keys, &vault, paths.iter().copied())
         .await?;
     // Same-base siblings need only their own bytes. For an older fork, trace the
     // retained history to distinguish an evicted ancestor from an independent branch.
@@ -509,7 +743,7 @@ async fn merge_branches(
         }) {
             graph
                 .index(
-                    backend,
+                    view,
                     keys,
                     &vault,
                     files
@@ -538,7 +772,7 @@ async fn merge_branches(
         let node = &graph.nodes[id];
         let sibling = match cached.take_if(|s| s.bundle.commit_id == *id) {
             Some(s) => s,
-            None => Snapshot::read(backend, keys, &vault, &node.path).await?,
+            None => Snapshot::read(view, keys, &vault, &node.path).await?,
         };
         let ancestors = graph.ancestors(std::slice::from_ref(id));
         // A writer may already have published a descendant of our entire candidate.
@@ -557,7 +791,7 @@ async fn merge_branches(
                 base.map(|h| &h.head_bundle.payload)
             }
             Some((_, _, n)) => {
-                loaded = Snapshot::read(backend, keys, &vault, &n.path).await?;
+                loaded = Snapshot::read(view, keys, &vault, &n.path).await?;
                 Some(&loaded.bundle.payload)
             }
             None => None,
@@ -585,7 +819,7 @@ async fn merge_branches(
     current.bundle.parent_commit_ids = direct_parents;
     current.bundle.revision = next_revision(max_revision)?;
     let snapshot = Snapshot::seal(keys, current.bundle)?;
-    snapshot.upload(backend).await?;
+    view.stage_snapshot(&snapshot).await?;
     graph.insert(&snapshot.path, &snapshot.bundle);
     remember(recent, &snapshot.bundle.commit_id);
     Ok(snapshot)
@@ -602,12 +836,72 @@ pub async fn publish_merged_snapshot(
     payload: SyncVaultPayload,
 ) -> Result<PublishedCommit, SyncError> {
     let kdf = base.map_or(kdf, |head| &head.manifest.kdf);
-    publish_with_kdf(backend, subkeys, config, vault_id, kdf, base, payload).await
+    let view = backend
+        .view(base.and_then(|head| head.git_pinned.as_ref()))
+        .await?;
+    if base.is_none()
+        && view
+            .git_pinned()
+            .is_some_and(|p| p.managed_files.contains_key(MANIFEST))
+    {
+        return Err(SyncError::PreconditionFailed);
+    }
+    publish_with_kdf(view, subkeys, config, vault_id, kdf, base, payload).await
+}
+
+impl PublishView<'_> {
+    /// Git confirms the whole tree at the ref update. Object stores need a manifest readback.
+    async fn put_manifest(
+        &self,
+        manifest: &RemoteManifest,
+        condition: &PutCondition,
+        keys: &SyncSubkeys,
+        files: &[RemoteObjectMeta],
+        known: &HashSet<String>,
+        retention: usize,
+    ) -> Result<Option<Arc<PinnedGitTree>>, SyncError> {
+        let body = Bytes::from(
+            serde_json::to_vec(manifest)
+                .map_err(|e| SyncError::Storage(format!("序列化同步清单失败：{e}")))?,
+        );
+        match self {
+            Self::Objects(objects) => {
+                objects.put_manifest(body, condition).await?;
+                Ok(None)
+            }
+            Self::Git {
+                git,
+                pinned,
+                staged,
+            } => {
+                let expired =
+                    retention_paths(self, keys, manifest, files, known, retention).await?;
+                let mut upserts = staged.clone();
+                upserts.insert(MANIFEST.into(), body);
+                for path in &expired {
+                    upserts.remove(path);
+                }
+                let deletes = expired
+                    .into_iter()
+                    .filter(|path| pinned.managed_files.contains_key(path))
+                    .collect::<Vec<_>>();
+                let next = git
+                    .push_atomic_commit(
+                        pinned,
+                        &upserts,
+                        &deletes,
+                        &format!("mica-sync r{}", manifest.head_revision),
+                    )
+                    .await?;
+                Ok(Some(Arc::new(next)))
+            }
+        }
+    }
 }
 
 /// Rotation supplies a new KDF while retaining the verified parent, its revision and its ETag.
 pub(super) async fn publish_with_kdf(
-    backend: &SyncRemoteClient,
+    mut view: PublishView<'_>,
     subkeys: &SyncSubkeys,
     config: &SyncConfig,
     vault_id: &str,
@@ -655,18 +949,18 @@ pub(super) async fn publish_with_kdf(
     )?;
     // A candidate sealed with a fresh key cannot be reconciled by a later old-key writer.
     // Remove only our own candidate when no manifest write could have committed it.
-    let mut unpublished = base
-        .is_none_or(|h| &h.manifest.kdf != kdf)
-        .then(|| current.path.clone());
+    let key_transition = base.is_none_or(|h| &h.manifest.kdf != kdf);
+    let mut unpublished =
+        (key_transition && matches!(view, PublishView::Objects(_))).then(|| current.path.clone());
     let result = async {
-        current.upload(backend).await?;
+        view.stage_snapshot(&current).await?;
         graph.insert(&current.path, &current.bundle);
         remember(&mut recent, &current.bundle.commit_id);
-        let mut files = backend.list_objects(SNAPSHOTS).await?;
+        let mut files = view.list(SNAPSHOTS).await?;
         let mut latest: Option<RemoteHeadState> = None;
         for attempt in 0..=MAX_RETRIES {
             current = merge_branches(
-                backend,
+                &mut view,
                 subkeys,
                 &mut graph,
                 &mut recent,
@@ -698,9 +992,26 @@ pub(super) async fn publish_with_kdf(
                 mac_b64: String::new(),
             };
             sign_manifest(&mut manifest, subkeys)?;
+            let known = graph.ancestors(&recent);
             let mut readback = None;
-            let written = match backend.put_manifest(&manifest, &condition).await {
-                Ok(()) => {
+            let written = match view
+                .put_manifest(
+                    &manifest,
+                    &condition,
+                    subkeys,
+                    &files,
+                    &known,
+                    config.snapshot_retention,
+                )
+                .await
+            {
+                Ok(Some(pinned)) => {
+                    return Ok(PublishedCommit {
+                        head: current.into_head(manifest, None, Some(pinned)),
+                        prune_error: None,
+                    });
+                }
+                Ok(None) => {
                     unpublished = None;
                     true
                 }
@@ -712,31 +1023,44 @@ pub(super) async fn publish_with_kdf(
                 // A lost response may follow a successful write. Keep the candidate and
                 // check its signed commit ID before reporting the outcome of the transition.
                 Err(e) if unpublished.take().is_some() => {
-                    match fetch_verified_manifest(backend, subkeys, Some(vault_id)).await {
+                    match view.verified_manifest(subkeys, Some(vault_id)).await {
                         Ok(Some(pair)) if pair.0.head_commit_id == current.bundle.commit_id => {
                             readback = Some(pair);
                             true
                         }
-                        _ => return Err(e),
+                        Err(read_error) => {
+                            tracing::warn!(error = %read_error, "写入清单后无法读取远端提交");
+                            return Err(e);
+                        }
+                        Ok(_) => return Err(e),
                     }
                 }
-                Err(SyncError::PreconditionFailed) if attempt < MAX_RETRIES => false,
+                Err(SyncError::PreconditionFailed) if attempt < MAX_RETRIES => {
+                    if let PublishView::Git { git, pinned, .. } = &mut view {
+                        if key_transition {
+                            return Err(SyncError::PreconditionFailed);
+                        }
+                        *pinned = Arc::new(git.fetch_branch(Some(&pinned.branch)).await?);
+                    }
+                    false
+                }
                 Err(e) => return Err(e),
             };
             let (observed, etag) = match readback {
                 Some(pair) => pair,
-                None => fetch_verified_manifest(backend, subkeys, Some(vault_id))
+                None => view
+                    .verified_manifest(subkeys, Some(vault_id))
                     .await?
                     .ok_or(SyncError::PreconditionFailed)?,
             };
-            files = backend.list_objects(SNAPSHOTS).await?;
-            let known = graph.ancestors(&recent);
-            if written
+            files = view.list(SNAPSHOTS).await?;
+            if let PublishView::Objects(objects) = &view
+                && written
                 && observed.head_commit_id == current.bundle.commit_id
                 && graph.unmerged_paths(&files, &known).is_empty()
             {
                 let prune_error = prune_snapshots(
-                    backend,
+                    objects,
                     subkeys,
                     &observed,
                     &files,
@@ -746,22 +1070,25 @@ pub(super) async fn publish_with_kdf(
                 .await
                 .err();
                 return Ok(PublishedCommit {
-                    head: RemoteHeadState {
-                        manifest: observed,
-                        manifest_etag: etag,
-                        head_bundle: current.bundle,
-                        raw_head_bytes: current.bytes,
-                    },
+                    head: current.into_head(observed, etag, None),
                     prune_error,
                 });
             }
+            if matches!(view, PublishView::Git { .. })
+                && base.is_some_and(|h| observed.head_commit_id == h.manifest.head_commit_id)
+                && graph.unmerged_paths(&files, &known).is_empty()
+            {
+                continue;
+            }
             condition = match_etag(etag.as_ref());
-            let refreshed = open_verified_head(backend, subkeys, observed, etag).await?;
+            let refreshed = view.open_verified_head(subkeys, observed, etag).await?;
             graph.insert(
                 &refreshed.manifest.head_snapshot_key,
                 &refreshed.head_bundle,
             );
-            if refreshed.head_bundle.commit_id != current.bundle.commit_id {
+            if view.git_pinned().is_some()
+                || refreshed.head_bundle.commit_id != current.bundle.commit_id
+            {
                 let mut covered = graph.ancestors(&refreshed.manifest.recent_commits);
                 // Both writers can merge the same two proposals before either writes the manifest.
                 // A verified winner with the identical parents and payload already contains both edits.
@@ -790,8 +1117,8 @@ pub(super) async fn publish_with_kdf(
         unreachable!("the final attempt returns a result")
     }
     .await;
-    if let (Err(error), Some(path)) = (&result, unpublished)
-        && let Err(cleanup) = backend.delete_object(&path).await
+    if let (Err(error), Some(path), PublishView::Objects(objects)) = (&result, unpublished, view)
+        && let Err(cleanup) = objects.delete_object(&path).await
     {
         return Err(SyncError::Storage(format!(
             "{error}；清理未提交的快照 {path} 失败：{cleanup}"
@@ -801,13 +1128,36 @@ pub(super) async fn publish_with_kdf(
 }
 
 async fn prune_snapshots(
-    backend: &SyncRemoteClient,
+    objects: &ObjectBackend,
     keys: &SyncSubkeys,
     manifest: &RemoteManifest,
     files: &[RemoteObjectMeta],
     known: &HashSet<String>,
     retention: usize,
 ) -> Result<(), SyncError> {
+    for path in retention_paths(
+        &PublishView::Objects(objects),
+        keys,
+        manifest,
+        files,
+        known,
+        retention,
+    )
+    .await?
+    {
+        objects.delete_object(&path).await?;
+    }
+    Ok(())
+}
+
+async fn retention_paths(
+    view: &PublishView<'_>,
+    keys: &SyncSubkeys,
+    manifest: &RemoteManifest,
+    files: &[RemoteObjectMeta],
+    known: &HashSet<String>,
+    retention: usize,
+) -> Result<Vec<String>, SyncError> {
     let mut history: Vec<_> = files
         .iter()
         .filter_map(|f| {
@@ -818,9 +1168,10 @@ async fn prune_snapshots(
         })
         .collect();
     history.sort_unstable_by(|a, b| b.cmp(a));
+    let mut expired = Vec::new();
     for (_, _, cid, path) in history.into_iter().skip(retention.max(5) - 1) {
         if cid.len() < 32 {
-            let Some((bytes, _)) = backend.get_object(path).await? else {
+            let Some((bytes, _)) = view.get(path).await? else {
                 continue;
             };
             let bundle = open_snapshot_bundle(&bytes, keys, &manifest.vault_id, None)?;
@@ -830,9 +1181,9 @@ async fn prune_snapshots(
         } else if !known.contains(cid) {
             continue;
         }
-        backend.delete_object(path).await?;
+        expired.push(path.clone());
     }
-    Ok(())
+    Ok(expired)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -851,7 +1202,7 @@ pub struct AvailableSnapshot {
 
 pub struct SnapshotHistory<'a> {
     pub snapshots: Vec<AvailableSnapshot>,
-    backend: &'a SyncRemoteClient,
+    pub(super) view: PublishView<'a>,
     keys: &'a SyncSubkeys,
     vault_id: &'a str,
 }
@@ -859,7 +1210,7 @@ pub struct SnapshotHistory<'a> {
 impl SnapshotHistory<'_> {
     pub async fn open(&self, item: &AvailableSnapshot) -> Result<SyncSnapshotBundle, SyncError> {
         item.location
-            .open(Some(self.backend), self.keys, self.vault_id)
+            .open(Some(&self.view), self.keys, self.vault_id)
             .await
     }
 }
@@ -867,15 +1218,14 @@ impl SnapshotHistory<'_> {
 impl SnapshotLocation {
     pub(super) async fn open(
         &self,
-        backend: Option<&SyncRemoteClient>,
+        view: Option<&PublishView<'_>>,
         keys: &SyncSubkeys,
         vault_id: &str,
     ) -> Result<SyncSnapshotBundle, SyncError> {
         let bytes = match self {
             Self::Remote(path) => {
-                let backend =
-                    backend.ok_or_else(|| SyncError::Network("此设备未开启云同步".into()))?;
-                object_bytes(backend, path).await?
+                let view = view.ok_or_else(|| SyncError::Network("此设备未开启云同步".into()))?;
+                view.bytes(path).await?
             }
             Self::Local(path) => Bytes::from(tokio::fs::read(path).await.map_err(backup_error)?),
         };
@@ -893,8 +1243,9 @@ pub async fn list_available_snapshots<'a>(
     subkeys: &'a SyncSubkeys,
     vault_id: &'a str,
 ) -> Result<SnapshotHistory<'a>, SyncError> {
-    let mut snapshots: Vec<_> = backend
-        .list_objects(SNAPSHOTS)
+    let view = backend.view(None).await?;
+    let mut snapshots: Vec<_> = view
+        .list(SNAPSHOTS)
         .await?
         .into_iter()
         .filter(|f| is_snapshot(&f.rel_path))
@@ -912,7 +1263,7 @@ pub async fn list_available_snapshots<'a>(
     snapshots.sort_by_key(|s| std::cmp::Reverse((s.created_at_ms, s.revision)));
     Ok(SnapshotHistory {
         snapshots,
-        backend,
+        view,
         keys: subkeys,
         vault_id,
     })
@@ -960,6 +1311,7 @@ mod tests {
     use super::*;
     use crate::sync::{
         crypto::{MasterSyncKey, fast_for_tests},
+        git::tests::GitFixture,
         http_client::test_http::Server,
         model::{HostRecord, SyncedNodeKind, SyncedRecord},
         webdav::tests::{Dav, config, password},
@@ -990,9 +1342,7 @@ mod tests {
                 username_or_access_key: user.into(),
                 ..Default::default()
             };
-            let secret = SyncBackendSecret {
-                password_or_secret_key: secret.into(),
-            };
+            let secret = SyncBackendSecret::password(secret);
             let client = build_sync_client(&cfg, &secret, SyncHttpClient::default());
             if valid {
                 assert!(client.is_ok(), "{provider:?}");
@@ -1025,6 +1375,160 @@ mod tests {
                 value,
             },
         );
+    }
+
+    #[tokio::test]
+    async fn git_racing_devices_merge_both_proposals_in_one_fast_forward_commit() {
+        let fixture = GitFixture::new().await;
+        let cfg = fixture.config();
+        let client = || {
+            build_sync_client(
+                &cfg,
+                &SyncBackendSecret::password("token"),
+                fixture.server.http.clone(),
+            )
+            .unwrap()
+        };
+        let (a, b) = (client(), client());
+        let (keys, kdf) = (keys(), fast_for_tests());
+        let r1 = publish_merged_snapshot(&a, &keys, &cfg, "vault", &kdf, None, Default::default())
+            .await
+            .unwrap()
+            .head;
+        let mut pa = r1.head_bundle.payload.clone();
+        let mut pb = pa.clone();
+        host(&mut pa, "A");
+        host(&mut pb, "B");
+        let cfg_b = SyncConfig {
+            device_id: "device-B".into(),
+            ..cfg.clone()
+        };
+        let (blocked, resume) = fixture.pause_push();
+        let (loser, winner) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            tokio::join!(
+                publish_merged_snapshot(&a, &keys, &cfg, "vault", &kdf, Some(&r1), pa),
+                async {
+                    blocked.await.unwrap();
+                    let result =
+                        publish_merged_snapshot(&b, &keys, &cfg_b, "vault", &kdf, Some(&r1), pb)
+                            .await;
+                    resume.send(()).unwrap();
+                    result
+                }
+            )
+        })
+        .await
+        .unwrap();
+        let winner = winner.unwrap().head;
+        let merged = loser.unwrap();
+        assert!(merged.prune_error.is_none());
+        let merged = merged.head;
+        assert_eq!(
+            (winner.manifest.head_revision, merged.manifest.head_revision),
+            (2, 3)
+        );
+        assert_eq!(
+            merged.head_bundle.payload.hosts.keys().collect::<Vec<_>>(),
+            ["A", "B"]
+        );
+        assert_eq!(merged.head_bundle.parent_commit_ids.len(), 2);
+        assert!(
+            merged
+                .head_bundle
+                .parent_commit_ids
+                .contains(&winner.manifest.head_commit_id)
+        );
+        let tree = merged.git_pinned.as_ref().unwrap();
+        for id in &merged.head_bundle.parent_commit_ids {
+            let (_, (bytes, _)) = tree
+                .managed_files
+                .iter()
+                .find(|(p, _)| snapshot_name(p).is_some_and(|(_, _, cid)| cid == id))
+                .unwrap();
+            let parent = open_snapshot_bundle(bytes, &keys, "vault", Some(id)).unwrap();
+            assert_eq!(
+                parent.parent_commit_ids,
+                [r1.manifest.head_commit_id.clone()]
+            );
+        }
+        let repo = &fixture.repo;
+        assert_eq!(repo.line(&["rev-list", "--count", "HEAD"], b""), "3");
+        assert_eq!(
+            repo.line(&["rev-parse", "HEAD^"], b""),
+            winner.git_pinned.unwrap().tip_oid.unwrap().to_hex()
+        );
+        let head = fetch_remote_head(&b, &keys, Some("vault"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(head.head_bundle, merged.head_bundle);
+    }
+
+    #[tokio::test]
+    async fn git_unrelated_edit_reuses_the_candidate_on_the_new_tip() {
+        let fixture = GitFixture::new().await;
+        let cfg = fixture.config();
+        let client = build_sync_client(
+            &cfg,
+            &SyncBackendSecret::password("token"),
+            fixture.server.http.clone(),
+        )
+        .unwrap();
+        let (keys, kdf) = (keys(), fast_for_tests());
+        let base = publish_merged_snapshot(
+            &client,
+            &keys,
+            &cfg,
+            "vault",
+            &kdf,
+            None,
+            Default::default(),
+        )
+        .await
+        .unwrap()
+        .head;
+        let repo = &fixture.repo;
+        repo.git(&["read-tree", "HEAD"], b"");
+        let readme = repo.line(&["hash-object", "-w", "--stdin"], b"user edit\n");
+        repo.git(
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "100644",
+                &readme,
+                "README.md",
+            ],
+            b"",
+        );
+        let tree = repo.line(&["write-tree"], b"");
+        let competing = repo.line(&["commit-tree", &tree, "-p", "HEAD"], b"Edit README\n");
+        repo.git(&["update-ref", "refs/heads/main", &competing], b"");
+        let (ads, fetches) = fixture.upload_counts();
+        let mut payload = base.head_bundle.payload.clone();
+        host(&mut payload, "A");
+        let published = publish_merged_snapshot(
+            &client,
+            &keys,
+            &cfg,
+            "vault",
+            &kdf,
+            Some(&base),
+            payload.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fixture.upload_counts(), (ads + 1, fetches + 1));
+        assert_eq!(repo.line(&["rev-list", "--count", "HEAD"], b""), "3");
+        assert_eq!(repo.line(&["rev-parse", "HEAD^"], b""), competing);
+        assert_eq!(repo.line(&["rev-parse", "HEAD:README.md"], b""), readme);
+        assert_eq!(
+            published.head.head_bundle.parent_commit_ids,
+            [base.manifest.head_commit_id]
+        );
+        assert_eq!(published.head.head_bundle.payload, payload);
+        assert_eq!(published.head.manifest.head_revision, 2);
+        assert_eq!(published.head.git_pinned.unwrap().managed_files.len(), 3);
     }
 
     async fn concurrent(tcp: bool, honor_conditions: bool) {
@@ -1355,7 +1859,13 @@ mod tests {
         b.delete_object(&manifest.head_snapshot_key).await.unwrap();
         manifest.head_snapshot_key = moved.clone();
         sign_manifest(&mut manifest, &keys).unwrap();
-        b.put_manifest(&manifest, &PutCondition::Any).await.unwrap();
+        b.put_object(
+            MANIFEST,
+            serde_json::to_vec(&manifest).unwrap().into(),
+            PutCondition::Any,
+        )
+        .await
+        .unwrap();
         let mut orphan = head.head_bundle.clone();
         orphan.commit_id = "deadbeef".repeat(4);
         let key = "snapshots/19990101T000000Z-r000001-deadbeefdeadbeef.mica.enc";
@@ -1382,7 +1892,7 @@ mod tests {
         .unwrap();
         files = b.list_objects(SNAPSHOTS).await.unwrap();
         prune_snapshots(
-            &b,
+            b.objects().unwrap(),
             &keys,
             &manifest,
             &files,
@@ -1392,7 +1902,7 @@ mod tests {
         .await
         .unwrap();
         assert!(b.get_object(&old_path).await.unwrap().is_none());
-        assert!(b.get_object(&key).await.unwrap().is_some());
+        assert!(b.get_object(key).await.unwrap().is_some());
         assert!(b.get_object(&moved).await.unwrap().is_some());
         let temp =
             std::env::temp_dir().join(format!("mica-stage3-history-{}", uuid::Uuid::new_v4()));
@@ -1502,7 +2012,13 @@ mod tests {
         }
         manifest.recent_commits.drain(..2);
         sign_manifest(&mut manifest, &keys).unwrap();
-        b.put_manifest(&manifest, &PutCondition::Any).await.unwrap();
+        b.put_object(
+            MANIFEST,
+            serde_json::to_vec(&manifest).unwrap().into(),
+            PutCondition::Any,
+        )
+        .await
+        .unwrap();
         let old_head = fetch_remote_head(&b, &keys, Some("vault"))
             .await
             .unwrap()
@@ -1514,7 +2030,12 @@ mod tests {
         snapshot.parent_commit_ids = vec![format!("{:016x}{:016x}", 1, 1)];
         snapshot.revision = 2;
         let late = Snapshot::seal(&keys, snapshot).unwrap();
-        late.upload(&b).await.unwrap();
+        b.view(None)
+            .await
+            .unwrap()
+            .stage_snapshot(&late)
+            .await
+            .unwrap();
         let published = publish_merged_snapshot(
             &b,
             &keys,

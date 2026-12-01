@@ -1,6 +1,8 @@
 pub mod backend;
 pub mod crypto;
 pub mod engine;
+pub mod git;
+pub mod git_pack;
 pub mod http_client;
 pub mod local_store;
 pub mod merge;

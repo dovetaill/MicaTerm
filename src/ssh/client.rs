@@ -24,6 +24,30 @@ trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
 type BoxedStream = Box<dyn AsyncStream>;
 
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static TEST_SSH_STREAM: Box<dyn Fn() -> tokio::io::DuplexStream + Send + Sync>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UntrustedHostKeyError {
+    pub host: String,
+    pub port: u16,
+    pub fingerprint: String,
+}
+
+impl std::fmt::Display for UntrustedHostKeyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "尚未信任 SSH 主机 {}:{} 的指纹 {}",
+            self.host, self.port, self.fingerprint
+        )
+    }
+}
+
+impl std::error::Error for UntrustedHostKeyError {}
+
 #[derive(Debug)]
 pub struct SshHostKeyPrompt {
     pub host: String,
@@ -99,19 +123,30 @@ impl client::Handler for SshClientHandler {
                 openssh_key,
             } => {
                 let (tx, rx) = oneshot::channel();
-                let _ = self
+                if self
                     .event_tx
                     .send(SshSessionEvent::HostKeyPrompt(SshHostKeyPrompt {
                         host: self.host.clone(),
                         port: self.port,
-                        fingerprint,
+                        fingerprint: fingerprint.clone(),
                         openssh_key: openssh_key.clone(),
                         decision_tx: tx,
-                    }));
-                let accepted = rx.await.unwrap_or(false);
-                if accepted {
-                    self.known_hosts
-                        .trust_openssh_key(&self.host, self.port, &openssh_key)?;
+                    }))
+                    .is_err()
+                {
+                    return Err(UntrustedHostKeyError {
+                        host: self.host.clone(),
+                        port: self.port,
+                        fingerprint,
+                    }
+                    .into());
+                }
+                if rx.await.context("SSH 主机指纹确认已中断")? {
+                    self.known_hosts.trust_if_absent_or_same(
+                        &self.host,
+                        self.port,
+                        &openssh_key,
+                    )?;
                     Ok(true)
                 } else {
                     bail!("已拒绝未知主机指纹 `{}:{}`", self.host, self.port)
@@ -188,7 +223,19 @@ impl Drop for SshClientSession {
     }
 }
 
-async fn connect_authenticated_ssh_handle(
+async fn direct_ssh_stream(host: &str, port: u16) -> Result<BoxedStream> {
+    #[cfg(test)]
+    if let Ok(stream) = TEST_SSH_STREAM.try_with(|connect| connect()) {
+        return Ok(Box::new(stream));
+    }
+    let tcp = TcpStream::connect((host, port)).await?;
+    if let Err(e) = tcp.set_nodelay(true) {
+        tracing::debug!(error = %e, "无法设置 SSH TCP_NODELAY");
+    }
+    Ok(Box::new(tcp))
+}
+
+pub(crate) async fn connect_authenticated_ssh_handle(
     config: &ResolvedSshConfig,
     known_hosts: KnownHostsStore,
     event_tx: &mpsc::UnboundedSender<SshSessionEvent>,
@@ -270,11 +317,9 @@ async fn connect_authenticated_ssh_handle(
                 "正在建立 TCP 连接 {}:{}...",
                 config.host, config.port
             )));
-            let tcp = TcpStream::connect((config.host.as_str(), config.port))
+            direct_ssh_stream(&config.host, config.port)
                 .await
-                .with_context(|| format!("无法连接到 `{}:{}`", config.host, config.port))?;
-            let _ = tcp.set_nodelay(true);
-            Box::new(tcp)
+                .with_context(|| format!("无法连接到 `{}:{}`", config.host, config.port))?
         }
     };
 

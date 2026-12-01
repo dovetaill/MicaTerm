@@ -48,6 +48,7 @@ rustls = { version = "0.23.46", default-features = false, features = ["std", "tl
 rustls-native-certs = "0.8.5"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1"
+sha1_smol = "1.0.1"
 sha2 = "0.10.9"
 syntect = { version = "5.3", default-features = false, features = ["parsing", "yaml-load", "regex-fancy"] }
 tokio = { version = "1.50.0", features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util", "fs"] }
@@ -63,6 +64,9 @@ keyring = { version = "3.6.3", features = ["windows-native"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3.6.3", features = ["apple-native"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+futures-channel = "0.3"
 
 [patch.crates-io]
 gpui-pre-windows = { path = "patches/gpui-pre-windows" }

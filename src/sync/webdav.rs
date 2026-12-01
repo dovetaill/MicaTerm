@@ -1,4 +1,3 @@
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
 use roxmltree::{Document, Node};
@@ -6,8 +5,8 @@ use roxmltree::{Document, Node};
 use super::{
     backend::{PutCondition, RemoteObjectMeta},
     http_client::{
-        DEFAULT_TIMEOUT, HttpFailure, HttpResponse, NormalizedSyncTarget, SyncHttpClient, child,
-        child_text, xml_document,
+        DEFAULT_TIMEOUT, HttpFailure, HttpResponse, NormalizedSyncTarget, SyncHttpClient,
+        basic_authorization, child, child_text, xml_document,
     },
     model::SyncError,
 };
@@ -27,14 +26,10 @@ impl WebDavBackend {
         username: &str,
         password: &str,
     ) -> Self {
-        let encoded = STANDARD.encode(format!("{username}:{password}"));
-        let mut authorization =
-            HeaderValue::from_str(&format!("Basic {encoded}")).expect("Base64 is ASCII");
-        authorization.set_sensitive(true);
         Self {
             target,
             http,
-            authorization,
+            authorization: basic_authorization(username, password),
         }
     }
 
@@ -332,9 +327,7 @@ pub(crate) mod tests {
     }
 
     pub fn password() -> SyncBackendSecret {
-        SyncBackendSecret {
-            password_or_secret_key: "pass".into(),
-        }
+        SyncBackendSecret::password("pass")
     }
 
     impl Dav {
@@ -497,9 +490,7 @@ pub(crate) mod tests {
         backend.delete_object(key).await.unwrap();
         backend.delete_object(key).await.unwrap();
         assert!(backend.get_object(key).await.unwrap().is_none());
-        let wrong = SyncBackendSecret {
-            password_or_secret_key: "wrong".into(),
-        };
+        let wrong = SyncBackendSecret::password("wrong");
         let branded = SyncConfig {
             provider: SyncProviderKind::JianguoyunWebDav,
             endpoint: "http://dav.jianguoyun.com/dav/".into(),

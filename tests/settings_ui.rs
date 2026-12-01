@@ -1,12 +1,16 @@
 #![cfg(target_os = "linux")]
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use gpui_kit::component::{ActiveTheme as _, TitleBar, WindowExt as _};
 use gpui_kit::{
-    App, AppContext as _, Bounds, Hsla, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, PlatformInput, Point, Window, WindowBounds, WindowOptions, point, px,
-    size,
+    App, AppContext as _, AsyncWindowContext, Bounds, ElementId, Entity, Hsla, Keystroke,
+    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformInput,
+    Point, ScrollDelta, ScrollEvent, Window, WindowBounds, WindowOptions, point, px, size,
 };
 use mica_term_gpui::domain::{
     CredentialStore as _, DEFAULT_DARK_THEME_ID, DEFAULT_LIGHT_THEME_ID, HostNode,
@@ -15,7 +19,7 @@ use mica_term_gpui::domain::{
 };
 use mica_term_gpui::storage::{AppPaths, WorkspaceStore};
 use mica_term_gpui::ui::modals::{
-    SettingsTab, dialog_button_bounds, open_confirm_dialog, open_logs_modal,
+    SettingsTab, SyncSettingsView, dialog_button_bounds, open_confirm_dialog, open_logs_modal,
     open_remote_editor_dialog, open_settings_modal_at, open_theme_editor_dialog,
     open_vscode_variants_dialog,
 };
@@ -29,6 +33,10 @@ use mica_term_gpui::ui::workspace::{PaneLayoutNode, TabSplitAxis};
 use mica_term_gpui::ui::{MicaWorkspace, register_bundled_fonts, register_keybindings};
 
 use mica_term_gpui::{sftp, ssh};
+#[path = "support/clipboard_platform.rs"]
+mod clipboard_platform;
+#[path = "support/git.rs"]
+mod git_peer;
 #[path = "support/sftp.rs"]
 mod sftp_peer;
 
@@ -1580,18 +1588,176 @@ fn applying_a_cloud_snapshot_keeps_in_flight_edits_and_refreshes_only_on_reconne
     });
 }
 
+fn redraw(window: &mut Window, cx: &mut App) {
+    window.refresh();
+    window.draw(cx).clear(cx);
+}
+
+async fn frame(ui: &mut AsyncWindowContext) {
+    ui.background_executor()
+        .timer(Duration::from_millis(25))
+        .await;
+    ui.update(redraw).unwrap();
+}
+
+async fn frames(
+    ui: &mut AsyncWindowContext,
+    count: usize,
+    mut check: impl FnMut(&mut Window, &mut App),
+) {
+    for _ in 0..count {
+        frame(ui).await;
+        ui.update(&mut check).unwrap();
+    }
+}
+
+async fn wait_for(
+    ui: &mut AsyncWindowContext,
+    operation: &str,
+    mut done: impl FnMut(&mut Window, &mut App) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        frame(ui).await;
+        if ui.update(&mut done).unwrap() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {operation}"
+        );
+    }
+}
+
+// Only the right pane scrolls. Re-measure after every real wheel event.
+fn reveal(
+    window: &mut Window,
+    cx: &mut App,
+    bounds: impl Fn(&App) -> Bounds<Pixels>,
+) -> Bounds<Pixels> {
+    let viewport = window.viewport_size();
+    let modal_top = (viewport.height - px(500.)) / 2.;
+    let top = modal_top + px(100.);
+    let bottom = modal_top + px(500. - 24.);
+    let center = point((viewport.width + px(208.)) / 2., (top + bottom) / 2.);
+    for _ in 0..16 {
+        let target = bounds(cx);
+        assert!(
+            target.size.width > px(0.) && target.size.height > px(0.),
+            "{target:?}"
+        );
+        if target.top() >= top && target.bottom() <= bottom {
+            return target;
+        }
+        let dy = (center.y - target.center().y).clamp(px(-260.), px(260.));
+        window.dispatch_event(
+            PlatformInput::Scroll(ScrollEvent {
+                position: center,
+                delta: ScrollDelta::Pixels(point(px(0.), dy)),
+                ..Default::default()
+            }),
+            cx,
+        );
+        redraw(window, cx);
+    }
+    panic!(
+        "control {:?} did not scroll inside {top:?}..{bottom:?}",
+        bounds(cx)
+    );
+}
+
+fn click_dialog(id: impl Into<ElementId>, window: &mut Window, cx: &mut App) {
+    let id = id.into();
+    let bounds = dialog_button_bounds(id.clone(), window, cx)
+        .unwrap_or_else(|| panic!("dialog button {id:?} is missing"));
+    assert!(Bounds::new(Point::default(), window.viewport_size()).contains(&bounds.center()));
+    click(bounds.center(), window, cx);
+}
+
+fn replace_text(value: &str, window: &mut Window, cx: &mut App) {
+    for key in ["ctrl-a", "backspace"] {
+        window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+    }
+    for ch in value.chars() {
+        let key = Keystroke::parse_with_os(&ch.to_string(), cx.platform_info().os).unwrap();
+        assert!(
+            window.dispatch_keystroke(key, cx),
+            "unhandled character {ch:?}"
+        );
+    }
+}
+
+fn sync_button(
+    view: &Entity<SyncSettingsView>,
+    id: impl Into<ElementId>,
+    ui: &mut AsyncWindowContext,
+) {
+    let id = id.into();
+    ui.update(|window, cx| {
+        let target = reveal(window, cx, |cx| {
+            view.read(cx)
+                .button_bounds(id.clone())
+                .unwrap_or_else(|| panic!("missing sync control {id:?}"))
+        });
+        click(target.center(), window, cx);
+    })
+    .unwrap();
+}
+
+fn run_sync_ui(
+    app: gpui_kit::Application,
+    paths: AppPaths,
+    runtime: &tokio::runtime::Runtime,
+    credentials: Arc<MemoryCredentialStore>,
+    exercise: impl AsyncFnOnce(&mut AsyncWindowContext, Entity<MicaWorkspace>, AppPaths) + 'static,
+) {
+    let store = WorkspaceStore::open(&paths.db_path).unwrap();
+    let snapshot = store.load_snapshot().unwrap();
+    let handle = runtime.handle().clone();
+    app.with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
+        gpui_kit::init(cx);
+        assert!(!cx.reduce_motion());
+        register_keybindings(cx);
+        register_bundled_fonts(cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(880.), px(560.)),
+                cx,
+            ))),
+            ..TitleBar::window_options()
+        };
+        let (window, workspace) = gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| {
+                MicaWorkspace::new(
+                    paths.clone(),
+                    store,
+                    snapshot,
+                    credentials,
+                    handle,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .unwrap();
+        let ui = window
+            .update(cx, |_, window, cx| window.to_async(cx))
+            .unwrap();
+        ui.spawn(async move |ui| {
+            exercise(ui, workspace, paths).await;
+            ui.update(|_, cx| cx.quit()).unwrap();
+        })
+        .detach();
+    });
+}
+
 #[test]
 fn sync_settings_inputs_buttons_pairing_and_modals_work_end_to_end() {
-    use std::{
-        cell::RefCell,
-        collections::HashMap,
-        rc::Rc,
-        sync::Mutex,
-        time::{Duration, Instant},
-    };
+    use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Mutex};
 
     use gpui_kit::{
-        AsyncWindowContext, ElementId, Entity, Focusable as _, Keystroke, ScrollDelta, ScrollEvent,
+        Focusable as _,
         component::input::{InputState, SelectAll},
     };
     use mica_term_gpui::{
@@ -1726,91 +1892,6 @@ fn sync_settings_inputs_buttons_pairing_and_modals_work_end_to_end() {
         }
     }
 
-    fn redraw(window: &mut Window, cx: &mut App) {
-        window.refresh();
-        window.draw(cx).clear(cx);
-    }
-
-    async fn frame(ui: &mut AsyncWindowContext) {
-        ui.background_executor().timer(Duration::from_millis(25)).await;
-        ui.update(redraw).unwrap();
-    }
-
-    async fn frames(
-        ui: &mut AsyncWindowContext,
-        count: usize,
-        mut check: impl FnMut(&mut Window, &mut App),
-    ) {
-        for _ in 0..count {
-            frame(ui).await;
-            ui.update(&mut check).unwrap();
-        }
-    }
-
-    async fn wait_for(
-        ui: &mut AsyncWindowContext,
-        operation: &str,
-        mut done: impl FnMut(&mut Window, &mut App) -> bool,
-    ) {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            frame(ui).await;
-            if ui.update(&mut done).unwrap() {
-                return;
-            }
-            assert!(Instant::now() < deadline, "timed out waiting for {operation}");
-        }
-    }
-
-    // Only the right pane scrolls. Re-measure after every real wheel event.
-    fn reveal(
-        window: &mut Window,
-        cx: &mut App,
-        bounds: impl Fn(&App) -> Bounds<Pixels>,
-    ) -> Bounds<Pixels> {
-        let viewport = window.viewport_size();
-        let modal_top = (viewport.height - px(500.)) / 2.;
-        let top = modal_top + px(100.);
-        let bottom = modal_top + px(500. - 24.);
-        let center = point((viewport.width + px(208.)) / 2., (top + bottom) / 2.);
-        for _ in 0..16 {
-            let target = bounds(cx);
-            assert!(target.size.width > px(0.) && target.size.height > px(0.), "{target:?}");
-            if target.top() >= top && target.bottom() <= bottom {
-                return target;
-            }
-            let dy = (center.y - target.center().y).clamp(px(-260.), px(260.));
-            window.dispatch_event(
-                PlatformInput::Scroll(ScrollEvent {
-                    position: center,
-                    delta: ScrollDelta::Pixels(point(px(0.), dy)),
-                    ..Default::default()
-                }),
-                cx,
-            );
-            redraw(window, cx);
-        }
-        panic!("control {:?} did not scroll inside {top:?}..{bottom:?}", bounds(cx));
-    }
-
-    fn click_dialog(id: impl Into<ElementId>, window: &mut Window, cx: &mut App) {
-        let id = id.into();
-        let bounds = dialog_button_bounds(id.clone(), window, cx)
-            .unwrap_or_else(|| panic!("dialog button {id:?} is missing"));
-        assert!(Bounds::new(Point::default(), window.viewport_size()).contains(&bounds.center()));
-        click(bounds.center(), window, cx);
-    }
-
-    fn replace_text(value: &str, window: &mut Window, cx: &mut App) {
-        for key in ["ctrl-a", "backspace"] {
-            window.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
-        }
-        for ch in value.chars() {
-            let key = Keystroke::parse_with_os(&ch.to_string(), cx.platform_info().os).unwrap();
-            assert!(window.dispatch_keystroke(key, cx), "unhandled character {ch:?}");
-        }
-    }
-
     async fn exercise(
         ui: &mut AsyncWindowContext,
         workspace: Entity<MicaWorkspace>,
@@ -1886,15 +1967,7 @@ fn sync_settings_inputs_buttons_pairing_and_modals_work_end_to_end() {
         frames(ui, 2, |window, cx| assert!(window.has_active_dialog(cx))).await;
 
         let button = |id: ElementId, ui: &mut AsyncWindowContext| {
-            ui.update(|window, cx| {
-                let target = reveal(window, cx, |cx| {
-                    view.read(cx)
-                        .button_bounds(id.clone())
-                        .unwrap_or_else(|| panic!("missing sync control {id:?}"))
-                });
-                click(target.center(), window, cx);
-            })
-            .unwrap();
+            sync_button(&view, id, ui);
         };
         let select =
             async |index: usize, provider: SyncProviderKind, ui: &mut AsyncWindowContext| {
@@ -1906,7 +1979,7 @@ fn sync_settings_inputs_buttons_pairing_and_modals_work_end_to_end() {
                         let focus = input(name, cx).focus_handle(cx);
                         assert_eq!(
                             window.is_action_available_in(&SelectAll, &focus),
-                            !provider.is_webdav(),
+                            provider.is_s3(),
                             "{name} on {provider:?}"
                         );
                     }
@@ -2250,8 +2323,6 @@ fn sync_settings_inputs_buttons_pairing_and_modals_work_end_to_end() {
     );
     let paths = AppPaths::from_root(&dir.0).unwrap();
     std::fs::create_dir(&paths.sync_backups_dir).unwrap();
-    let store = WorkspaceStore::open(&paths.db_path).unwrap();
-    let snapshot = store.load_snapshot().unwrap();
     let runtime =
         tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
     let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
@@ -2259,43 +2330,511 @@ fn sync_settings_inputs_buttons_pairing_and_modals_work_end_to_end() {
     let requests = Arc::new(Mutex::new(Requests::default()));
     let (stop, stopped) = oneshot::channel();
     let server = runtime.spawn(serve_dav(listener, requests.clone(), stopped));
-    let handle = runtime.handle().clone();
-    gpui_kit::platform::headless().with_assets(gpui_kit::assets::AllAssets).run(move |cx| {
-        gpui_kit::init(cx);
-        assert!(!cx.reduce_motion());
-        register_keybindings(cx);
-        register_bundled_fonts(cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(880.), px(560.)),
-                cx,
-            ))),
-            ..TitleBar::window_options()
-        };
-        let (window, workspace) = gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| {
-                MicaWorkspace::new(
-                    paths.clone(),
-                    store,
-                    snapshot,
-                    Arc::new(MemoryCredentialStore::default()),
-                    handle,
-                    window,
-                    cx,
-                )
-            })
-        })
-        .unwrap();
-        let ui = window.update(cx, |_, window, cx| window.to_async(cx)).unwrap();
-        ui.spawn(async move |ui| {
+    run_sync_ui(
+        gpui_kit::platform::headless(),
+        paths,
+        &runtime,
+        Arc::default(),
+        async move |ui, workspace, paths| {
             exercise(ui, workspace, paths, endpoint, requests).await;
-            ui.update(|_, cx| cx.quit()).unwrap();
-        })
-        .detach();
-    });
+        },
+    );
     stop.send(()).unwrap();
     runtime.block_on(server).unwrap();
+}
+
+async fn open_git_settings(
+    ui: &mut AsyncWindowContext,
+    workspace: &Entity<MicaWorkspace>,
+    paths: AppPaths,
+) -> Entity<SyncSettingsView> {
+    let view = ui
+        .update(|window, cx| {
+            assert_eq!(window.viewport_size(), size(px(880.), px(560.)));
+            open_settings_modal_at(workspace.clone(), paths, SettingsTab::Sync, window, cx)
+                .get()
+                .unwrap()
+                .clone()
+        })
+        .unwrap();
+    frame(ui).await;
+    view
+}
+
+async fn edit_git_input(
+    view: &Entity<SyncSettingsView>,
+    name: &str,
+    value: &str,
+    ui: &mut AsyncWindowContext,
+) {
+    let field = ui
+        .update(|window, cx| {
+            let input = view.read(cx).input(name).unwrap().clone();
+            let bounds = reveal(window, cx, |cx| input.read(cx).input_bounds());
+            click(bounds.center(), window, cx);
+            input
+        })
+        .unwrap();
+    frame(ui).await;
+    ui.update(|window, cx| replace_text(value, window, cx))
+        .unwrap();
+    frame(ui).await;
+    ui.update(|_, cx| assert_eq!(field.read(cx).value().as_ref(), value, "{name}"))
+        .unwrap();
+}
+
+#[test]
+fn git_settings_presets_credentials_and_ssh_key_dialog() {
+    use gpui_kit::{ClipboardItem, Focusable as _, component::input::SelectAll};
+    use mica_term_gpui::{
+        domain::sync_backend_secret_key,
+        sync::model::{SyncBackendSecret, SyncConfig, SyncProviderKind::*},
+    };
+
+    let dir =
+        TestDirectory(std::env::temp_dir().join(format!("mica-git-form-{}", uuid::Uuid::new_v4())));
+    let paths = AppPaths::from_root(&dir.0).unwrap();
+    let saved = SyncConfig {
+        provider: GitHub,
+        endpoint: "https://github.com/mica/vault.git".into(),
+        username_or_access_key: "alice".into(),
+        remote_prefix: "folder".into(),
+        git_branch: Some("mica-sync".into()),
+        git_web_base: Some("https://github.com".into()),
+        ..SyncConfig::default()
+    };
+    WorkspaceStore::open(&paths.db_path)
+        .unwrap()
+        .write_kv_json(mica_term_gpui::storage::store::KEY_SYNC_CONFIG, &saved)
+        .unwrap();
+    let credentials = Arc::new(MemoryCredentialStore::default());
+    credentials
+        .put_raw(
+            sync_backend_secret_key(),
+            &serde_json::to_string(&SyncBackendSecret::password("saved-pat")).unwrap(),
+        )
+        .unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    run_sync_ui(
+        clipboard_platform::headless_with_clipboard(),
+        paths,
+        &runtime,
+        credentials,
+        async move |ui, ws, paths| {
+            let view = open_git_settings(ui, &ws, paths).await;
+            let fields = [
+                "device", "endpoint", "prefix", "region", "bucket", "user", "secret", "password",
+                "branch", "web_base",
+            ];
+            let ids = |cx: &App| fields.map(|name| view.read(cx).input(name).unwrap().entity_id());
+            let value = |name, cx: &App| view.read(cx).input(name).unwrap().read(cx).value();
+            let initial = ui.update(|_, cx| ids(cx)).unwrap();
+            for (index, provider) in [(7, GitLab), (8, Gitee), (9, GenericGit), (6, GitHub)] {
+                sync_button(&view, ("sync-provider", index as usize), ui);
+                frames(ui, 1, |window, cx| {
+                    assert_eq!(ids(cx), initial);
+                    assert_eq!(view.read(cx).draft_provider(), provider);
+                    assert!(window.is_action_available_in(
+                        &SelectAll,
+                        &view.read(cx).input("branch").unwrap().focus_handle(cx)
+                    ));
+                    assert!(!window.is_action_available_in(
+                        &SelectAll,
+                        &view.read(cx).input("region").unwrap().focus_handle(cx)
+                    ));
+                    assert_eq!(
+                        value("secret", cx).as_ref(),
+                        if provider == GitHub { "saved-pat" } else { "" }
+                    );
+                })
+                .await;
+            }
+            for page in [SettingsTab::Shortcuts, SettingsTab::Sync] {
+                ui.update(|window, cx| click_dialog(("settings-page", page as usize), window, cx))
+                    .unwrap();
+                frames(ui, 1, |window, cx| {
+                    assert_eq!(ids(cx), initial);
+                    assert_eq!(
+                        window.is_action_available_in(
+                            &SelectAll,
+                            &view.read(cx).input("branch").unwrap().focus_handle(cx)
+                        ),
+                        page == SettingsTab::Sync
+                    );
+                })
+                .await;
+            }
+            for (name, foreign, original) in [
+                (
+                    "endpoint",
+                    "https://other.example/mica/vault.git",
+                    saved.endpoint.as_str(),
+                ),
+                ("user", "other", "alice"),
+                ("web_base", "https://other.example", "https://github.com"),
+            ] {
+                edit_git_input(&view, name, foreign, ui).await;
+                ui.update(|_, cx| assert!(value("secret", cx).is_empty()))
+                    .unwrap();
+                edit_git_input(&view, name, original, ui).await;
+                ui.update(|_, cx| assert_eq!(value("secret", cx).as_ref(), "saved-pat"))
+                    .unwrap();
+            }
+            sync_button(&view, "sync-git-ssh", ui);
+            frames(ui, 1, |_, cx| {
+                assert_eq!(
+                    value("endpoint", cx).as_ref(),
+                    "git@github.com:mica/vault.git"
+                )
+            })
+            .await;
+            sync_button(&view, "sync-git-https", ui);
+            frames(ui, 1, |_, cx| {
+                assert_eq!(value("endpoint", cx).as_ref(), saved.endpoint)
+            })
+            .await;
+            sync_button(&view, ("sync-provider", 9usize), ui);
+            frame(ui).await;
+            sync_button(&view, "sync-git-ssh", ui);
+            frames(ui, 1, |_, cx| {
+                assert_eq!(
+                    value("endpoint", cx).as_ref(),
+                    "git@git.example.com:owner/mica-vault.git"
+                )
+            })
+            .await;
+            edit_git_input(
+                &view,
+                "endpoint",
+                "ssh://git@local:2222/Org/It's%20Mine.git",
+                ui,
+            )
+            .await;
+            sync_button(&view, "sync-ssh-generate", ui);
+            let generated = ui
+                .update(|_, cx| {
+                    let public = view.read(cx).draft_ssh_public_key().unwrap().to_owned();
+                    assert!(
+                        public.starts_with("ssh-ed25519 ")
+                            && public.ends_with("mica-term-git-sync")
+                    );
+                    assert_eq!(
+                        cx.read_from_clipboard().unwrap().text().as_deref(),
+                        Some(public.as_str())
+                    );
+                    cx.write_to_clipboard(ClipboardItem::new_string("other".into()));
+                    public
+                })
+                .unwrap();
+            frame(ui).await;
+            sync_button(&view, "sync-ssh-copy-pub", ui);
+            ui.update(|_, cx| {
+                assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), generated)
+            })
+            .unwrap();
+            sync_button(&view, "sync-ssh-import", ui);
+            frame(ui).await;
+            ui.update(|window, cx| {
+                window.dispatch_keystroke(Keystroke::parse("enter").unwrap(), cx);
+                click_dialog("sync-ssh-import-ok", window, cx);
+            })
+            .unwrap();
+            frames(ui, 1, |window, cx| {
+                assert!(dialog_button_bounds("sync-ssh-import-ok", window, cx).is_some());
+                assert_eq!(
+                    view.read(cx).draft_ssh_public_key(),
+                    Some(generated.as_str())
+                );
+            })
+            .await;
+            ui.update(|window, cx| click_dialog("sync-ssh-import-cancel", window, cx))
+                .unwrap();
+            wait_for(ui, "dismiss cancelled key import", |w, cx| {
+                dialog_button_bounds("sync-ssh-import-ok", w, cx).is_none()
+            })
+            .await;
+            sync_button(&view, "sync-ssh-import", ui);
+            frame(ui).await;
+            let key = ssh::generate_ssh_keypair(ssh::SshKeyAlgorithm::Ed25519, "import-test", None)
+                .unwrap();
+            let pem = ui
+                .update(|window, cx| {
+                    let pem = window
+                        .focused_input(cx)
+                        .unwrap()
+                        .as_textarea()
+                        .unwrap()
+                        .clone();
+                    cx.write_to_clipboard(ClipboardItem::new_string(
+                        key.private_key_openssh.to_string(),
+                    ));
+                    assert!(window.dispatch_keystroke(Keystroke::parse("ctrl-v").unwrap(), cx));
+                    pem
+                })
+                .unwrap();
+            frame(ui).await;
+            ui.update(|window, cx| {
+                assert!(
+                    pem.read(cx).value().as_ref() == key.private_key_openssh.as_str(),
+                    "paste must preserve multiline PEM"
+                );
+                click_dialog("sync-ssh-import-ok", window, cx);
+            })
+            .unwrap();
+            wait_for(ui, "accepted imported key", |w, cx| {
+                dialog_button_bounds("sync-ssh-import-ok", w, cx).is_none()
+            })
+            .await;
+            ui.update(|_, cx| {
+                assert_eq!(
+                    view.read(cx).draft_ssh_public_key(),
+                    Some(key.meta.public_key_openssh.as_str())
+                )
+            })
+            .unwrap();
+        },
+    );
+}
+
+#[test]
+fn git_settings_pair_over_ssh_and_stop_public_http_push() {
+    use git_peer::{HttpTraffic, SshKeys};
+    use mica_term_gpui::{
+        domain::SnippetItem,
+        sync::model::SyncError,
+        ui::workspace::{SyncTimelineState, SyncUiStatus},
+    };
+    use parking_lot::Mutex;
+    use russh::keys::{HashAlg, PublicKey};
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let keys = Arc::new(Mutex::new(SshKeys {
+        host: git_peer::key(),
+        authorized: None,
+    }));
+    let ssh = git_peer::git_ssh(&runtime, keys.clone());
+    let ssh_addr = ssh.addr;
+    let endpoint = format!("ssh://git@{ssh_addr}/Org/It's%20Mine.git");
+    let traffic = Arc::new(Mutex::new(HttpTraffic::default()));
+    let (http, repo) = git_peer::git_http(&runtime, traffic.clone());
+    let http_endpoint = format!("http://{}/org/repo", http.addr);
+    let dir =
+        TestDirectory(std::env::temp_dir().join(format!("mica-git-pair-{}", uuid::Uuid::new_v4())));
+    let paths = AppPaths::from_root(&dir.0).unwrap();
+    run_sync_ui(
+        clipboard_platform::headless_with_clipboard(),
+        paths,
+        &runtime,
+        Arc::default(),
+        async move |ui, ws, paths| {
+            let hosts = ssh::KnownHostsStore::new(&paths.known_hosts_path);
+            let original = keys.lock().host.public_key().clone();
+            let trusted = || {
+                hosts
+                    .verify(&ssh_addr.ip().to_string(), ssh_addr.port(), &original)
+                    .unwrap()
+            };
+            let view = open_git_settings(ui, &ws, paths).await;
+            let button = |id: ElementId, ui: &mut AsyncWindowContext| sync_button(&view, id, ui);
+            let value = |name, cx: &App| view.read(cx).input(name).unwrap().read(cx).value();
+            let settled = |_: &mut Window, cx: &mut App| {
+                let ws = ws.read(cx);
+                !matches!(ws.sync_status, SyncUiStatus::Syncing(_))
+                    && !ws.sync_timeline_state.is_loading()
+            };
+            let check_pair = |cx: &App| {
+                let ws = ws.read(cx);
+                assert_eq!(ws.last_sync_action_error, None);
+                assert!(
+                    matches!(ws.sync_status, SyncUiStatus::Idle { revision: 1, .. }),
+                    "{:?}",
+                    ws.sync_status
+                );
+                assert_eq!(ws.sync_timeline_state, SyncTimelineState::Ready);
+                assert!(
+                    ws.sync_timeline
+                        .iter()
+                        .any(|s| s.revision == Some(1) && s.can_restore)
+                );
+                assert_eq!(value("branch", cx).as_ref(), "main");
+                assert_eq!(
+                    view.read(cx)
+                        .input("password")
+                        .unwrap()
+                        .read(cx)
+                        .presentation()
+                        .placeholder()
+                        .as_str(),
+                    "本机已解锁，不换绑金库可留空"
+                );
+            };
+            button("sync-auto".into(), ui);
+            button(("sync-provider", 9usize).into(), ui);
+            frame(ui).await;
+            edit_git_input(&view, "endpoint", &endpoint, ui).await;
+            button("sync-ssh-generate".into(), ui);
+            let public = ui
+                .update(|_, cx| {
+                    let public = view.read(cx).draft_ssh_public_key().unwrap().to_owned();
+                    assert_eq!(
+                        cx.read_from_clipboard().unwrap().text().as_deref(),
+                        Some(public.as_str())
+                    );
+                    public
+                })
+                .unwrap();
+            keys.lock().authorized = Some(PublicKey::from_openssh(&public).unwrap());
+            for confirm in [false, true] {
+                button("sync-probe".into(), ui);
+                wait_for(ui, "first-use fingerprint dialog", |w, cx| {
+                    dialog_button_bounds("confirm-dialog-ok", w, cx).is_some()
+                })
+                .await;
+                ui.update(|w, cx| {
+                    click_dialog(
+                        if confirm {
+                            "confirm-dialog-ok"
+                        } else {
+                            "confirm-dialog-cancel"
+                        },
+                        w,
+                        cx,
+                    )
+                })
+                .unwrap();
+                wait_for(ui, "SSH connection probe", |w, cx| {
+                    !view.read(cx).probing()
+                        && dialog_button_bounds("confirm-dialog-ok", w, cx).is_none()
+                })
+                .await;
+                ui.update(|_, cx| {
+                    let feedback = view.read(cx).probe_feedback();
+                    if confirm {
+                        assert!(
+                            matches!(feedback, Some(Ok(s)) if s.contains("连接成功")),
+                            "{feedback:?}"
+                        );
+                        assert_eq!(trusted(), ssh::KnownHostStatus::Trusted);
+                    } else {
+                        assert!(
+                            matches!(feedback, Some(Err(s)) if s.contains("拒绝未知主机指纹")),
+                            "{feedback:?}"
+                        );
+                        assert!(matches!(trusted(), ssh::KnownHostStatus::Unknown { .. }));
+                    }
+                })
+                .unwrap();
+            }
+            edit_git_input(&view, "password", "git-master", ui).await;
+            button("sync-save".into(), ui);
+            wait_for(ui, "SSH r1 and timeline", settled).await;
+            ui.update(|_, cx| check_pair(cx)).unwrap();
+            button(("sync-provider", 5usize).into(), ui);
+            frames(ui, 1, |_, cx| {
+                assert!(view.read(cx).draft_ssh_public_key().is_none());
+                for name in ["user", "secret", "branch", "web_base"] {
+                    assert!(value(name, cx).is_empty());
+                }
+            })
+            .await;
+            button(("sync-provider", 9usize).into(), ui);
+            frames(ui, 1, |_, cx| {
+                assert_eq!(view.read(cx).draft_ssh_public_key(), Some(public.as_str()));
+                assert_eq!(value("endpoint", cx).as_ref(), endpoint);
+            })
+            .await;
+            edit_git_input(&view, "endpoint", "ssh://git@foreign:2222/Org/Repo.git", ui).await;
+            ui.update(|_, cx| assert!(view.read(cx).draft_ssh_public_key().is_none()))
+                .unwrap();
+            button("sync-probe".into(), ui);
+            wait_for(ui, "foreign target rejected before dialing", |_, cx| {
+                !view.read(cx).probing()
+            })
+            .await;
+            ui.update(|_, cx| assert!(matches!(view.read(cx).probe_feedback(), Some(Err(s)) if s.contains("请填写同步专用 SSH 私钥")))).unwrap();
+            edit_git_input(&view, "endpoint", &endpoint, ui).await;
+            ui.update(|_, cx| {
+                assert_eq!(view.read(cx).draft_ssh_public_key(), Some(public.as_str()))
+            })
+            .unwrap();
+
+            let changed = git_peer::key();
+            let actual = changed.public_key().fingerprint(HashAlg::Sha256);
+            keys.lock().host = changed;
+            button("sync-now".into(), ui);
+            wait_for(ui, "changed SSH host key", settled).await;
+            ui.update(|w, cx| {
+                let ws = ws.read(cx);
+                let error = ws.last_sync_action_error.as_ref().unwrap();
+                assert!(
+                    error.contains(&format!("预期：{}", original.fingerprint(HashAlg::Sha256)))
+                        && error.contains(&format!("实际：{actual}")),
+                    "{error}"
+                );
+                assert!(dialog_button_bounds("confirm-dialog-ok", w, cx).is_none());
+                assert_eq!(trusted(), ssh::KnownHostStatus::Trusted);
+            })
+            .unwrap();
+
+            button(("sync-provider", 6usize).into(), ui);
+            frame(ui).await;
+            edit_git_input(&view, "endpoint", &http_endpoint, ui).await;
+            edit_git_input(&view, "secret", "token", ui).await;
+            edit_git_input(&view, "password", "http-master", ui).await;
+            button("sync-save".into(), ui);
+            wait_for(ui, "private GitHub repository r1", settled).await;
+            ui.update(|_, cx| check_pair(cx)).unwrap();
+            let tip = repo.line(&["rev-parse", "HEAD"], b"");
+            {
+                let mut traffic = traffic.lock();
+                assert!(traffic.pack_bytes > 0, "private pairing must upload a pack");
+                traffic.pack_bytes = 0;
+                traffic.public = true;
+            }
+            ui.update(|_, cx| {
+                ws.update(cx, |ws, cx| {
+                    ws.save_snippet(
+                        SnippetItem {
+                            id: "private-only".into(),
+                            title: "local edit".into(),
+                            group: String::new(),
+                            command: "pwd".into(),
+                            auto_enter: false,
+                        },
+                        cx,
+                    )
+                })
+            })
+            .unwrap();
+            frame(ui).await;
+            button("sync-now".into(), ui);
+            wait_for(ui, "visibility change before push", settled).await;
+            ui.update(|_, cx| {
+                assert_eq!(
+                    ws.read(cx).last_sync_action_error,
+                    Some(
+                        SyncError::RepositoryNotPrivate {
+                            visibility: "public".into()
+                        }
+                        .to_string()
+                    )
+                )
+            })
+            .unwrap();
+            assert_eq!(traffic.lock().pack_bytes, 0);
+            assert_eq!(repo.line(&["rev-parse", "HEAD"], b""), tip);
+        },
+    );
+    ssh.stop(&runtime);
+    http.stop(&runtime);
 }
 
 #[test]

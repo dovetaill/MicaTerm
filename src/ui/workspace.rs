@@ -26,8 +26,8 @@ use gpui_kit::component::{
     v_flex, v_resizable,
 };
 use gpui_kit::{
-    Anchor, AnyElement, AnyView, App, AppContext as _, Axis, Bounds, Context, Decorations, Entity,
-    FocusHandle, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
+    Anchor, AnyElement, AnyView, AnyWindowHandle, App, AppContext as _, Axis, Bounds, Context,
+    Decorations, Entity, FocusHandle, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
     PathPromptOptions, Pixels, Point, Render, SharedString, StatefulInteractiveElement as _,
     StyleRefinement, Styled as _, Task, WeakEntity, WeakFocusHandle, Window, WindowControlArea,
@@ -52,8 +52,8 @@ use crate::domain::{
 };
 use crate::sftp::posix_sh_quote;
 use crate::ssh::{
-    KeyDeployOutcome, KnownHostsStore, SshSessionEvent, deploy_public_key_to_host,
-    write_private_key_file_secure,
+    KeyDeployOutcome, KnownHostsStore, SshHostKeyPrompt, SshSessionEvent,
+    deploy_public_key_to_host, write_private_key_file_secure,
 };
 use crate::storage::{AppPaths, WorkspaceSnapshot, WorkspaceStore};
 use crate::terminal::{
@@ -83,6 +83,51 @@ use crate::ui::vault_view::{HostVaultLayout, SnippetTargetScope, VaultSection, V
 
 pub const MAX_PANES_PER_TAB: usize = 6;
 const SPLIT_HALF_GAP: f32 = 3.0;
+
+pub(crate) fn spawn_ssh_host_key_prompt_bridge(
+    win_h: AnyWindowHandle,
+    cx: &mut App,
+) -> mpsc::UnboundedSender<SshSessionEvent> {
+    spawn_host_key_prompt_bridge(win_h, cx, |p| {
+        (
+            "验证首次连接 Git SSH 服务器指纹",
+            format!(
+                "连接 {}:{} 前请确认服务器主机指纹：\n{}",
+                p.host, p.port, p.fingerprint
+            ),
+            "信任并继续",
+        )
+    })
+}
+
+fn spawn_host_key_prompt_bridge(
+    win_h: AnyWindowHandle,
+    cx: &mut App,
+    labels: fn(&SshHostKeyPrompt) -> (&'static str, String, &'static str),
+) -> mpsc::UnboundedSender<SshSessionEvent> {
+    let (events, mut receiver) = mpsc::unbounded_channel();
+    cx.spawn(async move |cx| {
+        while let Some(event) = receiver.recv().await {
+            if let SshSessionEvent::HostKeyPrompt(prompt) = event {
+                let (title, message, confirm) = labels(&prompt);
+                let (accepted, decision) = tokio::sync::oneshot::channel();
+                let opened = cx.update_window(win_h, move |_, window, cx| {
+                    // The dialog owns the only sender. Dismissing it drops the sender.
+                    let accepted = Cell::new(Some(accepted));
+                    open_confirm_dialog(title, message, confirm, window, cx, move |_, _| {
+                        if let Some(reply) = accepted.take() {
+                            let _ = reply.send(());
+                        }
+                    });
+                });
+                let confirmed = opened.is_ok() && decision.await.is_ok();
+                let _ = prompt.decision_tx.send(confirmed);
+            }
+        }
+    })
+    .detach();
+    events
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkspaceCenterMode {
@@ -1114,7 +1159,7 @@ pub struct MicaWorkspace {
     pub sync_timeline_state: SyncTimelineState,
     store: WorkspaceStore,
     pub(super) credentials: Arc<dyn CredentialStore>,
-    known_hosts: KnownHostsStore,
+    pub(super) known_hosts: KnownHostsStore,
     tokio_handle: tokio::runtime::Handle,
     focus_handle: FocusHandle,
 
@@ -1625,7 +1670,7 @@ impl MicaWorkspace {
 
     fn run_sync_operation(
         &mut self,
-        config: SyncConfig,
+        mut config: SyncConfig,
         operation: SyncOperation,
         manual: bool,
         mut window: Option<&mut Window>,
@@ -1660,6 +1705,9 @@ impl MicaWorkspace {
         let is_pair = matches!(operation, SyncOperation::Pair(..));
         let refresh_history = is_pair || matches!(operation, SyncOperation::Rotate(..));
         let same_target = is_pair && is_same_sync_target(&self.sync_config, &config);
+        if same_target {
+            config.vault_id.clone_from(&self.sync_config.vault_id);
+        }
         if is_pair && !same_target {
             self.sync_epoch = self.sync_epoch.wrapping_add(1);
             if self.sync_timeline_state.is_loading() {
@@ -1705,6 +1753,11 @@ impl MicaWorkspace {
         self.sync_status = SyncUiStatus::Syncing(label.into());
         self.sync_debounce_task = None;
         let last_commit = self.sync_meta.last_commit_id.clone();
+        let known_hosts = self.known_hosts.clone();
+        let ssh_events = window
+            .as_ref()
+            .filter(|_| manual)
+            .map(|window| spawn_ssh_host_key_prompt_bridge(window.window_handle(), cx));
         let (paths, credentials, http) = (
             self.paths.clone(),
             self.credentials.clone(),
@@ -1722,6 +1775,8 @@ impl MicaWorkspace {
                 local: &local,
                 last_commit_id: last_commit.as_deref(),
                 http,
+                known_hosts: Some(known_hosts),
+                ssh_events,
             };
             let result = match operation {
                 SyncOperation::Round => {
@@ -2055,16 +2110,23 @@ impl MicaWorkspace {
             self.sync_http.clone(),
         );
         let requested = config.clone();
+        let known_hosts = self.known_hosts.clone();
         let job = self.tokio_handle.spawn(async move {
-            let result =
-                engine::load_snapshot_timeline(&config, creds.as_ref(), &paths, http.clone()).await;
+            let result = engine::load_snapshot_timeline(
+                &config,
+                creds.as_ref(),
+                &paths,
+                http.clone(),
+                Some(known_hosts),
+            )
+            .await;
             match result {
                 Err(err) if config.enabled => {
                     let local = SyncConfig {
                         enabled: false,
                         ..config
                     };
-                    engine::load_snapshot_timeline(&local, creds.as_ref(), &paths, http)
+                    engine::load_snapshot_timeline(&local, creds.as_ref(), &paths, http, None)
                         .await
                         .map(|items| {
                             (
@@ -4625,6 +4687,16 @@ impl MicaWorkspace {
         let rt = self.tokio_handle.clone();
         let win_h = window.window_handle();
 
+        let events = spawn_host_key_prompt_bridge(win_h, cx, |p| {
+            (
+                "验证首次连接服务器指纹",
+                format!(
+                    "部署公钥前请确认服务器 {}:{} 的主机指纹：\n{}",
+                    p.host, p.port, p.fingerprint
+                ),
+                "信任并继续部署",
+            )
+        });
         cx.spawn(async move |weak, cx| {
             let mut installed = 0usize;
             let mut already = 0usize;
@@ -4633,41 +4705,7 @@ impl MicaWorkspace {
 
             for (hid, cfg) in tasks_input {
                 let host_label = cfg.name.clone();
-                let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<SshSessionEvent>();
-                let ev_pump = cx.spawn(async move |cx| {
-                    while let Some(ev) = ev_rx.recv().await {
-                        if let SshSessionEvent::HostKeyPrompt(prompt) = ev {
-                            let (ok_tx, ok_rx) = tokio::sync::oneshot::channel::<bool>();
-                            let ok_cell = Rc::new(std::cell::RefCell::new(Some(ok_tx)));
-                            let host_str = format!("{}:{}", prompt.host, prompt.port);
-                            let fp = prompt.fingerprint.clone();
-                            let opened = cx.update_window(win_h, |_, window, cx| {
-                                let ok_confirm = ok_cell.clone();
-                                open_confirm_dialog(
-                                    "验证首次连接服务器指纹",
-                                    format!(
-                                        "部署公钥前请确认服务器 {host_str} 的主机指纹：\n{fp}"
-                                    ),
-                                    "信任并继续部署",
-                                    window,
-                                    cx,
-                                    move |_, _| {
-                                        if let Some(ch) = ok_confirm.borrow_mut().take() {
-                                            let _ = ch.send(true);
-                                        }
-                                    },
-                                );
-                            });
-                            let accepted = if opened.is_ok() {
-                                ok_rx.await.unwrap_or(false)
-                            } else {
-                                false
-                            };
-                            let _ = prompt.decision_tx.send(accepted);
-                        }
-                    }
-                });
-
+                let ev_tx = events.clone();
                 let kh_run = kh.clone();
                 let pub_run = pub_line.clone();
                 let res = rt
@@ -4677,7 +4715,6 @@ impl MicaWorkspace {
                     .await
                     .map_err(anyhow::Error::from)
                     .and_then(|r| r);
-                let _ = ev_pump.await;
 
                 match res {
                     Ok(KeyDeployOutcome::Installed) => {
@@ -6823,6 +6860,71 @@ impl Render for MicaWorkspace {
 mod tests {
     use super::*;
     use crate::domain::SshHostConfig;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dismissing_foreground_ssh_prompt_replies_false() {
+        use crate::ui::modals::dialog_button_bounds;
+        use tokio::sync::oneshot::{self, error::TryRecvError};
+
+        gpui_kit::platform::headless()
+            .with_assets(gpui_kit::assets::AllAssets)
+            .run(|cx| {
+                gpui_kit::init(cx);
+                let (handle, _) = gpui_kit::open_window(Default::default(), cx, |_, cx| {
+                    cx.new(|_| gpui_kit::Empty)
+                })
+                .unwrap();
+                let events = spawn_ssh_host_key_prompt_bridge(handle, cx);
+                let (decision_tx, mut decision) = oneshot::channel();
+                events
+                    .send(SshSessionEvent::HostKeyPrompt(SshHostKeyPrompt {
+                        host: "fixture".into(),
+                        port: 2222,
+                        fingerprint: "SHA256:test".into(),
+                        openssh_key: String::new(),
+                        decision_tx,
+                    }))
+                    .unwrap();
+                cx.spawn(async move |cx| {
+                    let mut dismissed = false;
+                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(20))
+                            .await;
+                        handle
+                            .update(cx, |_, window, cx| {
+                                window.refresh();
+                                window.draw(cx).clear(cx);
+                                if !dismissed
+                                    && dialog_button_bounds("confirm-dialog-ok", window, cx)
+                                        .is_some()
+                                {
+                                    window.close_dialog(cx);
+                                    dismissed = true;
+                                }
+                            })
+                            .unwrap();
+                        match decision.try_recv() {
+                            Ok(confirmed) => {
+                                assert!(dismissed && !confirmed);
+                                break;
+                            }
+                            Err(TryRecvError::Empty) => assert!(
+                                std::time::Instant::now() < deadline,
+                                "dismissal must settle the SSH handshake"
+                            ),
+                            Err(TryRecvError::Closed) => {
+                                panic!("prompt dropped without a decision")
+                            }
+                        }
+                    }
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

@@ -3,14 +3,15 @@ use std::{collections::BTreeMap, path::PathBuf};
 
 use bytes::Bytes;
 use chrono::{DateTime, Local, Utc};
+use tokio::sync::mpsc;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::{
     backend::{
-        RemoteHeadState, SnapshotLocation, SyncRemoteClient, build_sync_client, fetch_remote_head,
-        fetch_unverified_manifest, fetch_verified_manifest, list_available_snapshots,
-        list_local_snapshots, open_verified_head, publish_merged_snapshot,
+        RemoteHeadState, SnapshotLocation, SyncRemoteClient, build_sync_client_with_context,
+        fetch_remote_head, list_available_snapshots, list_local_snapshots, publish_merged_snapshot,
+        publish_with_kdf,
     },
     crypto::{
         KdfParams, MasterSyncKey, SyncSubkeys, derive_from_password, open_snapshot_bundle,
@@ -23,6 +24,7 @@ use super::{
 };
 use crate::{
     domain::{CredentialStore, sync_backend_secret_key, sync_vault_key_id},
+    ssh::{KnownHostsStore, SshSessionEvent},
     storage::AppPaths,
 };
 
@@ -58,6 +60,7 @@ pub enum RestoreMode {
     FullRollback,
 }
 
+#[derive(Clone)]
 pub struct SyncRound<'a> {
     pub config: &'a SyncConfig,
     pub credentials: &'a dyn CredentialStore,
@@ -65,6 +68,8 @@ pub struct SyncRound<'a> {
     pub local: &'a LocalSyncState,
     pub last_commit_id: Option<&'a str>,
     pub http: SyncHttpClient,
+    pub known_hosts: Option<KnownHostsStore>,
+    pub ssh_events: Option<mpsc::UnboundedSender<SshSessionEvent>>,
 }
 
 pub struct ConfirmedSync {
@@ -104,10 +109,13 @@ fn cached_client(
     config: &SyncConfig,
     credentials: &dyn CredentialStore,
     http: SyncHttpClient,
+    paths: Option<&AppPaths>,
+    known_hosts: Option<KnownHostsStore>,
+    ssh_events: Option<mpsc::UnboundedSender<SshSessionEvent>>,
 ) -> Result<SyncRemoteClient, SyncError> {
     let secret = cached_backend_secret(credentials)?
         .ok_or_else(|| SyncError::AuthFailed("请在同步设置中填写云存储访问密码".into()))?;
-    build_sync_client(config, &secret, http)
+    build_sync_client_with_context(config, &secret, http, paths, known_hosts, ssh_events)
 }
 
 fn cached_master(
@@ -163,9 +171,20 @@ pub async fn probe_remote_target(
     secret: &SyncBackendSecret,
     http: SyncHttpClient,
 ) -> Result<RemoteProbeOutcome, SyncError> {
-    let client = build_sync_client(config, secret, http)?;
-    client.ensure_ready().await?;
-    Ok(match fetch_unverified_manifest(&client).await? {
+    probe_remote_target_with_context(config, secret, http, None, None, None).await
+}
+
+pub async fn probe_remote_target_with_context(
+    config: &SyncConfig,
+    secret: &SyncBackendSecret,
+    http: SyncHttpClient,
+    paths: Option<&AppPaths>,
+    known_hosts: Option<KnownHostsStore>,
+    ssh_events: Option<mpsc::UnboundedSender<SshSessionEvent>>,
+) -> Result<RemoteProbeOutcome, SyncError> {
+    let client =
+        build_sync_client_with_context(config, secret, http, paths, known_hosts, ssh_events)?;
+    Ok(match client.ready_view().await?.manifest().await? {
         None => RemoteProbeOutcome::EmptyReady,
         Some((manifest, _)) => RemoteProbeOutcome::ExistingVault {
             vault_id: manifest.vault_id,
@@ -175,6 +194,17 @@ pub async fn probe_remote_target(
 }
 
 impl SyncRound<'_> {
+    fn cached_client(&self) -> Result<SyncRemoteClient, SyncError> {
+        cached_client(
+            self.config,
+            self.credentials,
+            self.http.clone(),
+            Some(self.paths),
+            self.known_hosts.clone(),
+            self.ssh_events.clone(),
+        )
+    }
+
     async fn base(
         &self,
         keys: &SyncSubkeys,
@@ -261,9 +291,22 @@ pub async fn setup_or_pair_vault(
     require_existing_manifest: bool,
 ) -> Result<(SyncConfig, ConfirmedSync), SyncError> {
     let config = round.config;
-    let client = build_sync_client(config, secret, round.http.clone())?;
-    client.ensure_ready().await?;
-    let manifest = fetch_unverified_manifest(&client).await?;
+    let client = build_sync_client_with_context(
+        config,
+        secret,
+        round.http.clone(),
+        Some(round.paths),
+        round.known_hosts.clone(),
+        round.ssh_events.clone(),
+    )?;
+    let view = client.ready_view().await?;
+    let mut bound = config.clone();
+    if bound.git_branch.is_none()
+        && let Some(pinned) = view.git_pinned()
+    {
+        bound.git_branch = Some(pinned.branch.clone());
+    }
+    let manifest = view.manifest().await?;
     let (id, confirmed) = if let Some((manifest, etag)) = manifest {
         let id = manifest.vault_id.clone();
         if let Some(expected) = &config.vault_id
@@ -282,14 +325,13 @@ pub async fn setup_or_pair_vault(
         };
         let keys = SyncSubkeys::derive(master, &id);
         verify_manifest(&manifest, &keys)?;
-        let head = open_verified_head(&client, &keys, manifest, etag).await?;
+        let head = view.open_verified_head(&keys, manifest, etag).await?;
         let switching_vault = meta_vault_id.is_some_and(|old| old != id.as_str());
         let round = if switching_vault {
             &SyncRound {
                 local: clean_local_if_new_vault.unwrap_or(round.local),
                 last_commit_id: None,
-                http: round.http.clone(),
-                ..*round
+                ..round.clone()
             }
         } else {
             round
@@ -345,8 +387,7 @@ pub async fn setup_or_pair_vault(
             Utc::now().timestamp_millis(),
         )
         .remote_next;
-        let published =
-            publish_merged_snapshot(&client, &keys, config, &id, &kdf, None, payload).await?;
+        let published = publish_with_kdf(view, &keys, config, &id, &kdf, None, payload).await?;
         cache_master(round.credentials, &id, &master)?;
         (
             id,
@@ -363,7 +404,6 @@ pub async fn setup_or_pair_vault(
         .credentials
         .put_raw(sync_backend_secret_key(), &backend_secret)
         .map_err(storage_error)?;
-    let mut bound = config.clone();
     bound.enabled = true;
     bound.vault_id = Some(id);
     Ok((bound, confirmed))
@@ -373,8 +413,10 @@ pub async fn execute_sync_round(round: &SyncRound<'_>) -> Result<SyncRoundOutcom
     let config = round.config;
     let id = vault_id(config)?;
     let keys = cached_subkeys(config, round.credentials)?;
-    let client = cached_client(config, round.credentials, round.http.clone())?;
-    let (manifest, etag) = fetch_verified_manifest(&client, &keys, Some(id))
+    let client = round.cached_client()?;
+    let view = client.view(None).await?;
+    let (manifest, etag) = view
+        .verified_manifest(&keys, Some(id))
         .await?
         .ok_or_else(|| SyncError::NotFound("manifest.json".into()))?;
     let base = round.base(&keys).await;
@@ -392,6 +434,7 @@ pub async fn execute_sync_round(round: &SyncRound<'_>) -> Result<SyncRoundOutcom
                     manifest_etag: etag,
                     head_bundle: bundle,
                     raw_head_bytes: raw,
+                    git_pinned: view.git_pinned().cloned(),
                 },
                 merged,
             )
@@ -406,7 +449,7 @@ pub async fn execute_sync_round(round: &SyncRound<'_>) -> Result<SyncRoundOutcom
                 }
                 Err(err) => return Err(err),
             };
-            let head = open_verified_head(&client, &keys, manifest, etag).await?;
+            let head = view.open_verified_head(&keys, manifest, etag).await?;
             let ancestor = if matches_base {
                 Some(&head.head_bundle)
             } else {
@@ -430,15 +473,17 @@ pub async fn rotate_vault_master_password(
     let kdf = KdfParams::default();
     let master = password_key(password, &kdf).await?;
     let old = cached_subkeys(config, round.credentials)?;
-    let client = cached_client(config, round.credentials, round.http.clone())?;
-    let head = fetch_remote_head(&client, &old, Some(id))
+    let client = round.cached_client()?;
+    let view = client.view(None).await?;
+    let head = view
+        .remote_head(&old, Some(id))
         .await?
         .ok_or_else(|| SyncError::NotFound("manifest.json".into()))?;
     let base = round.base(&old).await?;
     let merged = round.merge(base.as_ref().map(|(b, _)| b), &head.head_bundle.payload);
     let keys = SyncSubkeys::derive(&master, id);
-    let published = super::backend::publish_with_kdf(
-        &client,
+    let published = publish_with_kdf(
+        view,
         &keys,
         config,
         id,
@@ -461,25 +506,13 @@ pub async fn rotate_vault_master_password(
     })
 }
 
-pub async fn load_snapshot_bundle_from_source(
-    source: &SnapshotSource,
-    config: &SyncConfig,
-    credentials: &dyn CredentialStore,
-    http: SyncHttpClient,
-) -> Result<SyncSnapshotBundle, SyncError> {
-    let keys = cached_subkeys(config, credentials)?;
-    let client = if matches!(source, SnapshotSource::Remote { .. }) && config.enabled {
-        Some(cached_client(config, credentials, http)?)
-    } else {
-        None
-    };
-    let location = match source {
-        SnapshotSource::Remote { rel_path } => SnapshotLocation::Remote(rel_path.clone()),
-        SnapshotSource::LocalBackup { path, .. } => SnapshotLocation::Local(path.clone()),
-    };
-    location
-        .open(client.as_ref(), &keys, vault_id(config)?)
-        .await
+impl SnapshotSource {
+    fn location(&self) -> SnapshotLocation {
+        match self {
+            Self::Remote { rel_path } => SnapshotLocation::Remote(rel_path.clone()),
+            Self::LocalBackup { path, .. } => SnapshotLocation::Local(path.clone()),
+        }
+    }
 }
 
 pub async fn load_snapshot_timeline(
@@ -487,33 +520,36 @@ pub async fn load_snapshot_timeline(
     credentials: &dyn CredentialStore,
     paths: &AppPaths,
     http: SyncHttpClient,
+    known_hosts: Option<KnownHostsStore>,
 ) -> Result<Vec<SnapshotListItem>, SyncError> {
-    let vault = config.vault_id.as_deref().unwrap_or_default();
-    let keys = match &config.vault_id {
-        Some(id) => cached_master(credentials, id)?.map(|k| SyncSubkeys::derive(&k, id)),
+    let unlocked = match config.vault_id.as_deref() {
+        Some(id) => cached_master(credentials, id)?.map(|k| (id, SyncSubkeys::derive(&k, id))),
         None => None,
     };
     let client = if config.enabled {
-        Some(cached_client(config, credentials, http)?)
+        Some(cached_client(
+            config,
+            credentials,
+            http,
+            Some(paths),
+            known_hosts,
+            None,
+        )?)
     } else {
         None
     };
-    let files = if let Some(client) = &client {
-        list_available_snapshots(
-            client,
-            &paths.sync_backups_dir,
-            keys.as_ref().ok_or(SyncError::MissingMasterKey)?,
-            vault,
-        )
-        .await?
-        .snapshots
+    let (files, view) = if let Some(client) = &client {
+        let (vault, keys) = unlocked.as_ref().ok_or(SyncError::MissingMasterKey)?;
+        let history =
+            list_available_snapshots(client, &paths.sync_backups_dir, keys, vault).await?;
+        (history.snapshots, Some(history.view))
     } else {
-        list_local_snapshots(&paths.sync_backups_dir).await?
+        (list_local_snapshots(&paths.sync_backups_dir).await?, None)
     };
     let mut items = Vec::with_capacity(files.len());
     for file in files {
-        let preview = if let Some(keys) = &keys {
-            match file.location.open(client.as_ref(), keys, vault).await {
+        let preview = if let Some((vault, keys)) = &unlocked {
+            match file.location.open(view.as_ref(), keys, vault).await {
                 Ok(b) => Some(b),
                 Err(
                     SyncError::CorruptedSnapshot(_)
@@ -532,7 +568,7 @@ pub async fn load_snapshot_timeline(
             SnapshotLocation::Local(path) => {
                 let file_name = path
                     .file_name()
-                    .unwrap_or_default()
+                    .unwrap_or(path.as_os_str())
                     .to_string_lossy()
                     .into_owned();
                 (
@@ -549,7 +585,7 @@ pub async fn load_snapshot_timeline(
                             .format("%Y-%m-%d %H:%M:%S")
                             .to_string()
                     })
-                    .unwrap_or_default();
+                    .unwrap_or_else(|| b.created_at_ms.to_string());
                 let origin = match &source {
                     SnapshotSource::Remote { .. } => "云端",
                     SnapshotSource::LocalBackup { file_name, .. } => file_name
@@ -701,13 +737,23 @@ pub async fn prepare_restore(
     mode: RestoreMode,
 ) -> Result<PreparedRestore, SyncError> {
     let config = round.config;
-    let target =
-        load_snapshot_bundle_from_source(source, config, round.credentials, round.http.clone())
-            .await?;
     let keys = cached_subkeys(config, round.credentials)?;
+    let id = vault_id(config)?;
+    let location = source.location();
+    let client;
+    let view = if config.enabled && matches!(location, SnapshotLocation::Remote(_)) {
+        client = round.cached_client()?;
+        Some(client.view(None).await?)
+    } else {
+        None
+    };
+    let target = location.open(view.as_ref(), &keys, id).await?;
     let (head, cloud_error) = if config.enabled {
-        let client = cached_client(config, round.credentials, round.http.clone())?;
-        match fetch_remote_head(&client, &keys, config.vault_id.as_deref()).await {
+        let observed = match view {
+            Some(view) => view.remote_head(&keys, Some(id)).await,
+            None => fetch_remote_head(&round.cached_client()?, &keys, Some(id)).await,
+        };
+        match observed {
             Ok(Some(head)) => (Some(head.head_bundle), None),
             Ok(None) => return Err(SyncError::NotFound("manifest.json".into())),
             Err(e @ SyncError::Network(_))
@@ -750,6 +796,8 @@ mod tests {
         domain::{HostNode, MemoryCredentialStore, SecretPayload, SshHostConfig, host_secret_key},
         storage::{WorkspaceSnapshot, WorkspaceStore},
         sync::{
+            backend::build_sync_client,
+            git::tests::GitFixture,
             http_client::test_http::Server,
             local_store::{LocalSyncMeta, apply_merged_payload_to_local, extract_local_sync_state},
             webdav::tests::{Dav, config, password},
@@ -775,6 +823,16 @@ mod tests {
     }
 
     impl Device {
+        fn git(fixture: &GitFixture, name: &str) -> Self {
+            let mut device = Self::new(&fixture.server.endpoint, name);
+            device.config = SyncConfig {
+                device_name: name.into(),
+                device_id: name.into(),
+                ..fixture.config()
+            };
+            device
+        }
+
         fn new(endpoint: &str, name: &str) -> Self {
             let dir =
                 Directory(std::env::temp_dir().join(format!("mica-engine-{}", Uuid::new_v4())));
@@ -829,6 +887,8 @@ mod tests {
                 local,
                 last_commit_id: self.meta.last_commit_id.as_deref(),
                 http: server.http.clone(),
+                known_hosts: None,
+                ssh_events: None,
             }
         }
 
@@ -839,9 +899,10 @@ mod tests {
             keys: &SyncSubkeys,
             confirmed: Option<&SyncSnapshotBundle>,
             rollback: bool,
+            conflict: bool,
         ) {
             let now = Utc::now().timestamp_millis();
-            let merged = merge_vault_payloads(
+            let mut merged = merge_vault_payloads(
                 Some(&before.payload),
                 &before.payload,
                 desired,
@@ -849,6 +910,7 @@ mod tests {
                 false,
                 now,
             );
+            merged.overwrote_unpushed_local |= conflict;
             let (snapshot, cleanup_err) = apply_merged_payload_to_local(
                 &self.store,
                 &self.paths,
@@ -870,9 +932,14 @@ mod tests {
 
         async fn pair(&mut self, server: &Server, pass: &str) -> Result<(), SyncError> {
             let before = self.capture();
+            let secret = if self.config.provider.is_git() {
+                SyncBackendSecret::password("token")
+            } else {
+                password()
+            };
             let (config, c) = setup_or_pair_vault(
                 &self.round(&before, server),
-                &password(),
+                &secret,
                 pass,
                 &self.config.scopes,
                 self.meta.vault_id.as_deref(),
@@ -881,7 +948,14 @@ mod tests {
             )
             .await?;
             self.config = config;
-            self.apply(&before, &c.bundle.payload, &c.keys, Some(&c.bundle), false);
+            self.apply(
+                &before,
+                &c.bundle.payload,
+                &c.keys,
+                Some(&c.bundle),
+                false,
+                c.overwrote_unpushed_local,
+            );
             Ok(())
         }
 
@@ -890,7 +964,14 @@ mod tests {
             if let SyncRoundOutcome::Confirmed(c) =
                 execute_sync_round(&self.round(&before, server)).await?
             {
-                self.apply(&before, &c.bundle.payload, &c.keys, Some(&c.bundle), false);
+                self.apply(
+                    &before,
+                    &c.bundle.payload,
+                    &c.keys,
+                    Some(&c.bundle),
+                    false,
+                    c.overwrote_unpushed_local,
+                );
             }
             Ok(())
         }
@@ -906,9 +987,241 @@ mod tests {
                 &r.keys,
                 r.head.as_ref(),
                 mode == RestoreMode::FullRollback,
+                r.overwrote_unpushed_local,
             );
             self.sync(server).await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn git_retention_pinned_timeline_restore_and_deleted_bound_branch() {
+        let fixture = GitFixture::new().await;
+        fixture.seed_files();
+        let repo = &fixture.repo;
+        repo.git(&["branch", "-m", "master"], b"");
+        let unmanaged = || {
+            repo.git(
+                &["ls-tree", "HEAD", "README.md", "run", "link", "subdir"],
+                b"",
+            )
+        };
+        let original_files = unmanaged();
+        let mut a = Device::git(&fixture, "A");
+        a.config.snapshot_retention = 5;
+        let server = &fixture.server;
+        let token = SyncBackendSecret::password("token");
+        assert_eq!(
+            probe_remote_target(&a.config, &token, server.http.clone())
+                .await
+                .unwrap(),
+            RemoteProbeOutcome::EmptyReady
+        );
+        let (ads, packs) = fixture.upload_counts();
+        a.pair(server, "master").await.unwrap();
+        assert_eq!(fixture.upload_counts(), (ads + 1, packs + 1));
+        assert_eq!(a.config.git_branch.as_deref(), Some("master"));
+        assert_eq!(repo.line(&["rev-list", "--count", "HEAD"], b""), "2");
+        let local = a.capture();
+        let (ads, packs) = fixture.upload_counts();
+        assert!(matches!(
+            execute_sync_round(&a.round(&local, server)).await.unwrap(),
+            SyncRoundOutcome::UpToDate { revision: 1 }
+        ));
+        assert_eq!(fixture.upload_counts(), (ads + 1, packs));
+        for revision in 2..=9 {
+            let parent = repo.line(&["rev-parse", "HEAD"], b"");
+            a.snapshot.hosts.get_mut("A").unwrap().name = format!("host r{revision}");
+            a.sync(server).await.unwrap();
+            assert_eq!(a.meta.last_revision, revision);
+            assert_eq!(repo.line(&["rev-parse", "HEAD^"], b""), parent);
+            assert_eq!(
+                repo.line(&["log", "-1", "--format=%s"], b""),
+                format!("mica-sync r{revision}")
+            );
+            assert_eq!(unmanaged(), original_files);
+        }
+        assert_eq!(repo.line(&["rev-list", "--count", "HEAD"], b""), "10");
+        assert!(repo.git(&["fsck", "--full"], b"").is_empty());
+        let files = repo.line(&["ls-tree", "-r", "--name-only", "HEAD:MicaTerm"], b"");
+        assert_eq!(files.lines().count(), 6);
+        assert!(files.lines().any(|p| p == "manifest.json"));
+        let timeline = || {
+            load_snapshot_timeline(
+                &a.config,
+                &a.credentials,
+                &a.paths,
+                server.http.clone(),
+                None,
+            )
+        };
+        let (ads, packs) = fixture.upload_counts();
+        let warm = timeline().await.unwrap();
+        assert_eq!(fixture.upload_counts(), (ads + 1, packs));
+        std::fs::remove_dir_all(a.paths.sync_dir.join("git_cache")).unwrap();
+        fixture.corrupt_next_fetch();
+        assert!(matches!(timeline().await, Err(SyncError::Storage(_))));
+        let (ads, packs) = fixture.upload_counts();
+        let cold = timeline().await.unwrap();
+        assert_eq!(fixture.upload_counts(), (ads + 1, packs + 1));
+        let remote = |items: &[SnapshotListItem]| {
+            items
+                .iter()
+                .filter(|i| matches!(i.source, SnapshotSource::Remote { .. }))
+                .map(|i| {
+                    assert!(i.can_restore);
+                    (i.revision.unwrap(), i.commit_id.clone().unwrap())
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(remote(&warm), remote(&cold));
+        assert_eq!(
+            remote(&cold).iter().map(|(r, _)| *r).collect::<Vec<_>>(),
+            [9, 8, 7, 6, 5]
+        );
+        let source = &cold.iter().find(|i| i.revision == Some(5)).unwrap().source;
+        let local = a.capture();
+        std::fs::remove_dir_all(a.paths.sync_dir.join("git_cache")).unwrap();
+        let (ads, packs) = fixture.upload_counts();
+        let restore = prepare_restore(&a.round(&local, server), source, RestoreMode::FullRollback)
+            .await
+            .unwrap();
+        assert_eq!(fixture.upload_counts(), (ads + 1, packs + 1));
+        assert_eq!(restore.head.unwrap().revision, 9);
+        assert_eq!(restore.payload.hosts["A"].value.name, "host r5");
+
+        repo.git(&["update-ref", "refs/heads/main", "HEAD"], b"");
+        repo.git(&["symbolic-ref", "HEAD", "refs/heads/main"], b"");
+        repo.git(&["update-ref", "-d", "refs/heads/master"], b"");
+        assert!(matches!(
+            execute_sync_round(&a.round(&local, server)).await,
+            Err(SyncError::NotFound(_))
+        ));
+        assert!(matches!(
+            a.pair(server, "").await,
+            Err(SyncError::NotFound(_))
+        ));
+        assert_eq!(
+            repo.line(&["for-each-ref", "--format=%(refname)"], b""),
+            "refs/heads/main"
+        );
+    }
+
+    #[tokio::test]
+    async fn git_first_pair_conflict_backup_and_stale_password_rotation() {
+        let fixture = GitFixture::new().await;
+        let server = &fixture.server;
+        let (mut a, mut b) = (Device::git(&fixture, "A"), Device::git(&fixture, "B"));
+        let (blocked, resume) = fixture.pause_push();
+        let (first, winner) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(a.pair(server, "losing key"), async {
+                blocked.await.unwrap();
+                let result = b.pair(server, "master").await;
+                resume.send(()).unwrap();
+                result
+            })
+        })
+        .await
+        .unwrap();
+        assert_eq!(first.unwrap_err(), SyncError::PreconditionFailed);
+        winner.unwrap();
+        assert!(cached_backend_secret(&a.credentials).unwrap().is_none());
+        assert_eq!(b.config.git_branch.as_deref(), Some("main"));
+        let repo = &fixture.repo;
+        assert_eq!(repo.line(&["rev-list", "--count", "HEAD"], b""), "1");
+        assert_eq!(
+            repo.line(&["ls-tree", "--name-only", "HEAD:MicaTerm/snapshots"], b"")
+                .lines()
+                .count(),
+            1
+        );
+        let (ads, packs) = fixture.upload_counts();
+        a.pair(server, "master").await.unwrap();
+        assert_eq!(fixture.upload_counts(), (ads + 1, packs + 1));
+        assert_eq!(a.meta.last_revision, 2);
+        let (ads, packs) = fixture.upload_counts();
+        b.sync(server).await.unwrap();
+        assert_eq!(fixture.upload_counts(), (ads + 1, packs + 1));
+        assert_eq!(b.meta.last_commit_id, a.meta.last_commit_id);
+        assert!(b.snapshot.hosts.get("A").is_some());
+
+        a.snapshot.hosts.get_mut("A").unwrap().name = "older local edit".into();
+        b.snapshot.hosts.get_mut("A").unwrap().name = "winning edit".into();
+        let (blocked, resume) = fixture.pause_push();
+        let (loser, winner) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            tokio::join!(a.sync(server), async {
+                blocked.await.unwrap();
+                let result = b.sync(server).await;
+                resume.send(()).unwrap();
+                result
+            })
+        })
+        .await
+        .unwrap();
+        winner.unwrap();
+        loser.unwrap();
+        assert_eq!(a.meta.last_revision, 4);
+        assert_eq!(
+            a.store
+                .load_snapshot()
+                .unwrap()
+                .hosts
+                .get("A")
+                .unwrap()
+                .name,
+            "winning edit"
+        );
+        let keys = cached_subkeys(&a.config, &a.credentials).unwrap();
+        let backups = list_local_snapshots(&a.paths.sync_backups_dir)
+            .await
+            .unwrap();
+        let guards: Vec<_> = backups.iter().filter(|s| matches!(&s.location, SnapshotLocation::Local(p) if p.file_name().unwrap().to_string_lossy().starts_with("conflict-guard-"))).collect();
+        assert_eq!(guards.len(), 1);
+        let backup = guards[0]
+            .location
+            .open(None, &keys, vault_id(&a.config).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(backup.payload.hosts["A"].value.name, "older local edit");
+        assert_eq!(backup.revision, 2);
+
+        b.sync(server).await.unwrap();
+        let before = a.capture();
+        let round = a.round(&before, server);
+        let base_path = a.paths.sync_dir.join("base_snapshot.mica.enc");
+        let base = std::fs::read(&base_path).unwrap();
+        b.snapshot.hosts.get_mut("B").unwrap().name = "old-key update".into();
+        let (blocked, resume) = fixture.pause_push();
+        let (rotation, writer) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(rotate_vault_master_password(&round, "new master"), async {
+                blocked.await.unwrap();
+                let result = b.sync(server).await;
+                resume.send(()).unwrap();
+                result
+            })
+        })
+        .await
+        .unwrap();
+        assert!(matches!(rotation, Err(SyncError::PreconditionFailed)));
+        writer.unwrap();
+        assert_eq!(std::fs::read(&base_path).unwrap(), base);
+        assert_eq!(repo.line(&["rev-list", "--count", "HEAD"], b""), "5");
+        a.sync(server).await.unwrap();
+        assert_eq!(a.snapshot.hosts.get("B").unwrap().name, "old-key update");
+        let before = a.capture();
+        let rotated = rotate_vault_master_password(&a.round(&before, server), "new master")
+            .await
+            .unwrap();
+        assert_eq!(rotated.bundle.revision, 6);
+        assert_eq!(repo.line(&["rev-list", "--count", "HEAD"], b""), "6");
+        assert_eq!(
+            b.sync(server).await.unwrap_err(),
+            SyncError::InvalidMasterPassword
+        );
+        b.pair(server, "new master").await.unwrap();
+        assert_eq!(
+            b.meta.last_commit_id.as_deref(),
+            Some(rotated.bundle.commit_id.as_str())
+        );
     }
 
     #[tokio::test]
@@ -928,9 +1241,7 @@ mod tests {
         let previous_scopes = b.config.scopes.clone();
         b.config.scopes.hosts = true;
         let local = b.capture();
-        let invalid = SyncBackendSecret {
-            password_or_secret_key: "bad access password".into(),
-        };
+        let invalid = SyncBackendSecret::password("bad access password");
         let round = b.round(&local, &server);
         assert!(matches!(
             setup_or_pair_vault(
@@ -989,6 +1300,7 @@ mod tests {
             &confirmed.keys,
             Some(&confirmed.bundle),
             false,
+            confirmed.overwrote_unpushed_local,
         );
         assert!(b.snapshot.hosts.get("A").is_some() && b.snapshot.hosts.get("B").is_some());
         a.sync(&server).await.unwrap();
@@ -1071,8 +1383,15 @@ mod tests {
         .await;
         let mut device = Device::new(&server.endpoint, "old");
         device.pair(&server, "master").await.unwrap();
-        let client =
-            cached_client(&device.config, &device.credentials, server.http.clone()).unwrap();
+        let client = cached_client(
+            &device.config,
+            &device.credentials,
+            server.http.clone(),
+            Some(&device.paths),
+            None,
+            None,
+        )
+        .unwrap();
         client.delete_object("manifest.json").await.unwrap();
         device.snapshot.hosts.remove_cascade("old");
         let local = device.capture();
@@ -1135,6 +1454,7 @@ mod tests {
             &first.keys,
             Some(&first.bundle),
             false,
+            first.overwrote_unpushed_local,
         );
         assert_eq!(
             device.snapshot.hosts.nodes[0].parent_id.as_deref(),
@@ -1156,6 +1476,7 @@ mod tests {
             &pull.keys,
             Some(&pull.bundle),
             false,
+            pull.overwrote_unpushed_local,
         );
         assert!(
             device.store.load_snapshot().unwrap().hosts.nodes[0]
@@ -1213,6 +1534,7 @@ mod tests {
             &device.credentials,
             &device.paths,
             SyncHttpClient::default(),
+            None,
         )
         .await
         .unwrap();
@@ -1306,10 +1628,15 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["A", "B"]
         );
-        let history =
-            load_snapshot_timeline(&b.config, &b.credentials, &b.paths, server.http.clone())
-                .await
-                .unwrap();
+        let history = load_snapshot_timeline(
+            &b.config,
+            &b.credentials,
+            &b.paths,
+            server.http.clone(),
+            None,
+        )
+        .await
+        .unwrap();
         assert!(
             history
                 .windows(2)
@@ -1379,16 +1706,22 @@ mod tests {
             &rotated.keys,
             Some(&rotated.bundle),
             false,
+            rotated.overwrote_unpushed_local,
         );
         assert_eq!(
             a.sync(&server).await.unwrap_err(),
             SyncError::InvalidMasterPassword
         );
         a.pair(&server, "new master").await.unwrap();
-        let history =
-            load_snapshot_timeline(&b.config, &b.credentials, &b.paths, server.http.clone())
-                .await
-                .unwrap();
+        let history = load_snapshot_timeline(
+            &b.config,
+            &b.credentials,
+            &b.paths,
+            server.http.clone(),
+            None,
+        )
+        .await
+        .unwrap();
         assert!(
             history
                 .iter()

@@ -21,6 +21,10 @@ pub enum SyncProviderKind {
     AliyunOss,
     QiniuKodo,
     GenericS3,
+    GitHub,
+    GitLab,
+    Gitee,
+    GenericGit,
 }
 
 impl SyncProviderKind {
@@ -32,11 +36,29 @@ impl SyncProviderKind {
             Self::AliyunOss => "阿里云 OSS",
             Self::QiniuKodo => "七牛云 Kodo",
             Self::GenericS3 => "通用 S3",
+            Self::GitHub => "GitHub",
+            Self::GitLab => "GitLab",
+            Self::Gitee => "Gitee 码云",
+            Self::GenericGit => "通用 Git",
         }
     }
 
     pub fn is_webdav(self) -> bool {
         matches!(self, Self::JianguoyunWebDav | Self::GenericWebDav)
+    }
+
+    pub fn is_s3(self) -> bool {
+        matches!(
+            self,
+            Self::TencentCos | Self::AliyunOss | Self::QiniuKodo | Self::GenericS3
+        )
+    }
+
+    pub fn is_git(self) -> bool {
+        matches!(
+            self,
+            Self::GitHub | Self::GitLab | Self::Gitee | Self::GenericGit
+        )
     }
 
     pub fn default_endpoint(self) -> &'static str {
@@ -87,6 +109,10 @@ pub struct SyncConfig {
     pub path_style: bool,
     pub username_or_access_key: String,
     pub scopes: SyncScopeConfig,
+    #[serde(default)]
+    pub git_branch: Option<String>,
+    #[serde(default)]
+    pub git_web_base: Option<String>,
 }
 
 impl Default for SyncConfig {
@@ -111,13 +137,30 @@ impl Default for SyncConfig {
             path_style: provider.default_path_style(),
             username_or_access_key: String::new(),
             scopes: SyncScopeConfig::default(),
+            git_branch: None,
+            git_web_base: None,
         }
     }
 }
 
-#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+#[derive(Default, Clone, Serialize, Deserialize, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct SyncBackendSecret {
+    #[serde(default)]
     pub password_or_secret_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_private_key_pem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_passphrase: Option<String>,
+}
+
+impl SyncBackendSecret {
+    pub fn password(value: impl Into<String>) -> Self {
+        Self {
+            password_or_secret_key: value.into(),
+            ssh_private_key_pem: None,
+            ssh_passphrase: None,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -132,6 +175,14 @@ pub enum SyncError {
         remote_vault_id: String,
     },
     AuthFailed(String),
+    RepositoryNotPrivate {
+        visibility: String,
+    },
+    UntrustedSshHost {
+        host: String,
+        port: u16,
+        fingerprint: String,
+    },
     RateLimited {
         retry_after_secs: Option<u64>,
         message: String,
@@ -162,6 +213,18 @@ impl fmt::Display for SyncError {
                 "云端金库标识不匹配（本机 {local_vault_id}，远端 {remote_vault_id}）"
             ),
             Self::AuthFailed(msg) => write!(f, "云存储鉴权失败：{msg}"),
+            Self::RepositoryNotPrivate { visibility } => write!(
+                f,
+                "安全策略拦截：检测到目标 Git 仓库为非私有状态（{visibility}），请先在托管平台将其设为私有（Private）仓库后再同步"
+            ),
+            Self::UntrustedSshHost {
+                host,
+                port,
+                fingerprint,
+            } => write!(
+                f,
+                "SSH 主机 {host}:{port} 尚未受信任，请前往同步设置确认主机指纹 {fingerprint}"
+            ),
             Self::RateLimited {
                 retry_after_secs,
                 message,
@@ -172,7 +235,7 @@ impl fmt::Display for SyncError {
                 }
                 Ok(())
             }
-            Self::PreconditionFailed => f.write_str("远端并发写入条件冲突（ETag 已更新）"),
+            Self::PreconditionFailed => f.write_str("远端并发写入条件冲突（远端状态已更新）"),
             Self::NotFound(msg) => write!(f, "未找到远端同步对象：{msg}"),
             Self::Network(msg) => write!(f, "云同步网络异常：{msg}"),
             Self::Storage(msg) => write!(f, "云同步存储错误：{msg}"),

@@ -474,9 +474,7 @@ mod tests {
         }).await;
         let backend = build_sync_client(
             &config(&server.endpoint),
-            &SyncBackendSecret {
-                password_or_secret_key: SK.into(),
-            },
+            &SyncBackendSecret::password(SK),
             server.http.clone(),
         )
         .unwrap();
@@ -556,9 +554,7 @@ mod tests {
             let server = Server::start(false, move |_| std::future::ready(reply(200, body))).await;
             let backend = build_sync_client(
                 &config(&server.endpoint),
-                &SyncBackendSecret {
-                    password_or_secret_key: SK.into(),
-                },
+                &SyncBackendSecret::password(SK),
                 server.http.clone(),
             )
             .unwrap();

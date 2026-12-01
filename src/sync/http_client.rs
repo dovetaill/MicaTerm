@@ -1,5 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri, header};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
@@ -12,7 +13,10 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_perc
 use roxmltree::{Document, Node};
 use url::{Position, Url};
 
-use super::model::{SyncConfig, SyncError, SyncProviderKind};
+use super::{
+    git::NormalizedGitTarget,
+    model::{SyncConfig, SyncError, SyncProviderKind},
+};
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BODY: usize = 64 * 1024 * 1024;
@@ -41,7 +45,8 @@ impl SyncHttpClient {
     pub fn new() -> Result<Self, SyncError> {
         Ok(Self {
             client: Arc::new(tokio::sync::OnceCell::new_with(Some(Self::transport()?))),
-            ..Self::default()
+            #[cfg(test)]
+            test_wire: None,
         })
     }
 
@@ -136,7 +141,14 @@ fn network_error(error: impl std::error::Error) -> SyncError {
     SyncError::Network(message)
 }
 
-fn encode_component(value: &str) -> String {
+pub(super) fn basic_authorization(username: &str, password: &str) -> HeaderValue {
+    let encoded = STANDARD.encode(format!("{username}:{password}"));
+    let mut value = HeaderValue::from_str(&format!("Basic {encoded}")).expect("Base64 is ASCII");
+    value.set_sensitive(true);
+    value
+}
+
+pub(super) fn encode_component(value: &str) -> String {
     utf8_percent_encode(value, URI_RESERVED).to_string()
 }
 
@@ -148,13 +160,13 @@ pub fn encode_uri_path_segments(segments: &[&str]) -> String {
         .join("/")
 }
 
-fn decode_component(value: &str) -> Result<std::borrow::Cow<'_, str>, SyncError> {
+pub(super) fn decode_component(value: &str) -> Result<std::borrow::Cow<'_, str>, SyncError> {
     percent_decode_str(value)
         .decode_utf8()
         .map_err(|e| SyncError::Storage(format!("路径编码不是有效的 UTF-8：{e}")))
 }
 
-fn check_relative_path(path: &str) -> Result<(), SyncError> {
+pub(super) fn check_relative_path(path: &str) -> Result<(), SyncError> {
     if path.split('/').any(|s| matches!(s, "." | "..")) {
         return Err(SyncError::Storage(
             "同步对象路径不能包含 . 或 .. 路径段".into(),
@@ -174,8 +186,20 @@ pub struct NormalizedSyncTarget {
 }
 
 pub fn is_same_sync_target(a: &SyncConfig, b: &SyncConfig) -> bool {
-    if a.provider != b.provider
-        || a.username_or_access_key.trim() != b.username_or_access_key.trim()
+    if a.provider != b.provider {
+        return false;
+    }
+    if a.provider.is_git() {
+        return match (NormalizedGitTarget::parse(a), NormalizedGitTarget::parse(b)) {
+            (Ok(left), Ok(right)) => {
+                left == right
+                    && left.https_username(&a.username_or_access_key)
+                        == right.https_username(&b.username_or_access_key)
+            }
+            _ => false,
+        };
+    }
+    if a.username_or_access_key.trim() != b.username_or_access_key.trim()
         || (a.provider == SyncProviderKind::GenericS3 && a.path_style != b.path_style)
     {
         return false;
@@ -204,7 +228,7 @@ impl NormalizedSyncTarget {
         }
         check_relative_path(prefix)?;
         let bucket = config.bucket.trim();
-        if !webdav && bucket.is_empty() {
+        if provider.is_s3() && bucket.is_empty() {
             return Err(SyncError::Storage("请填写对象存储桶名称".into()));
         }
         let region = config.region.trim();
@@ -243,7 +267,7 @@ impl NormalizedSyncTarget {
         let path_style = provider == GenericS3 && config.path_style;
         let host = url.host_str().expect("validated HTTP host");
         let jianguoyun = host == "jianguoyun.com" || host.ends_with(".jianguoyun.com");
-        if !webdav && !path_style {
+        if provider.is_s3() && !path_style {
             let prefix = format!("{}.", bucket.to_ascii_lowercase());
             let service = host.strip_prefix(&prefix).unwrap_or(host);
             if region.is_empty() {
@@ -470,23 +494,7 @@ impl HttpResponse {
             (412, _) | (_, "PreconditionFailed" | "ConditionalRequestConflict") => {
                 SyncError::PreconditionFailed
             }
-            (429 | 503, _) | (_, "SlowDown" | "Throttling") => {
-                let retry_after_secs = self
-                    .headers
-                    .get(header::RETRY_AFTER)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| {
-                        s.parse().ok().or_else(|| {
-                            chrono::DateTime::parse_from_rfc2822(s).ok().map(|d| {
-                                (d.timestamp() - chrono::Utc::now().timestamp()).max(0) as u64
-                            })
-                        })
-                    });
-                SyncError::RateLimited {
-                    retry_after_secs,
-                    message,
-                }
-            }
+            (429 | 503, _) | (_, "SlowDown" | "Throttling") => self.rate_limited(message),
             _ if xml.is_err() => SyncError::Storage(message),
             (404, "" | "NoSuchKey" | "NotFound") => {
                 return Err(HttpFailure::MissingObject(message));
@@ -513,6 +521,24 @@ impl HttpResponse {
             _ => SyncError::Storage(message),
         };
         Err(error.into())
+    }
+
+    pub(super) fn rate_limited(&self, message: String) -> SyncError {
+        let retry_after_secs = self
+            .headers
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| {
+                s.parse().ok().or_else(|| {
+                    chrono::DateTime::parse_from_rfc2822(s)
+                        .ok()
+                        .map(|d| (d.timestamp() - chrono::Utc::now().timestamp()).max(0) as u64)
+                })
+            });
+        SyncError::RateLimited {
+            retry_after_secs,
+            message,
+        }
     }
 
     pub(super) fn etag(&self) -> Result<Option<String>, SyncError> {
@@ -553,15 +579,18 @@ impl HttpResponse {
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/http1.rs"]
+mod http1;
+
+#[cfg(test)]
 pub(crate) mod test_http {
+    use super::http1::serve;
+    pub use super::http1::{DropResponse, reply};
     use super::*;
     use http::Response;
     use hyper_util::rt::TokioIo;
     use tokio::{
-        io::{
-            AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
-            DuplexStream,
-        },
+        io::{AsyncRead, AsyncWrite, DuplexStream},
         net::TcpListener,
         sync::mpsc,
         task::{JoinHandle, JoinSet},
@@ -689,61 +718,6 @@ pub(crate) mod test_http {
         fn drop(&mut self) {
             self.task.abort();
         }
-    }
-
-    // One HTTP/1 exchange per connection, with real wire headers and content lengths.
-    async fn serve<S, F, Fut>(stream: S, handler: Arc<F>)
-    where
-        S: AsyncRead + AsyncWrite + Unpin,
-        F: Fn(Request<Bytes>) -> Fut,
-        Fut: Future<Output = Response<Bytes>>,
-    {
-        let mut stream = BufReader::new(stream);
-        let mut line = String::new();
-        if stream.read_line(&mut line).await.unwrap() == 0 {
-            return;
-        }
-        let mut parts = line.split_ascii_whitespace();
-        let mut request = Request::builder()
-            .method(parts.next().unwrap())
-            .uri(parts.next().unwrap());
-        loop {
-            line.clear();
-            stream.read_line(&mut line).await.unwrap();
-            if line == "\r\n" {
-                break;
-            }
-            let (name, value) = line.trim_end().split_once(':').unwrap();
-            request = request.header(name, value.trim_start());
-        }
-        let size = request
-            .headers_ref()
-            .unwrap()
-            .get(header::CONTENT_LENGTH)
-            .map_or(0, |v| v.to_str().unwrap().parse().unwrap());
-        let mut body = vec![0; size];
-        stream.read_exact(&mut body).await.unwrap();
-        let reply = handler(request.body(body.into()).unwrap()).await;
-        let mut head = format!(
-            "HTTP/1.1 {}\r\ncontent-length: {}\r\nconnection: close\r\n",
-            reply.status(),
-            reply.body().len()
-        );
-        for (name, value) in reply.headers() {
-            head.push_str(&format!("{name}: {}\r\n", value.to_str().unwrap()));
-        }
-        head.push_str("\r\n");
-        let stream = stream.get_mut();
-        stream.write_all(head.as_bytes()).await.unwrap();
-        stream.write_all(reply.body()).await.unwrap();
-        stream.shutdown().await.unwrap();
-    }
-
-    pub fn reply(status: u16, body: impl Into<Bytes>) -> Response<Bytes> {
-        Response::builder()
-            .status(status)
-            .body(body.into())
-            .unwrap()
     }
 }
 
