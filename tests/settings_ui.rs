@@ -1639,12 +1639,17 @@ fn reveal(
     let modal_top = (viewport.height - px(500.)) / 2.;
     let top = modal_top + px(100.);
     let bottom = modal_top + px(500. - 24.);
+    let margin = (viewport.width - (viewport.width * 0.88).clamp(px(760.), px(1080.))) / 2.;
     let center = point((viewport.width + px(208.)) / 2., (top + bottom) / 2.);
     for _ in 0..16 {
         let target = bounds(cx);
         assert!(
             target.size.width > px(0.) && target.size.height > px(0.),
             "{target:?}"
+        );
+        assert!(
+            target.left() >= margin + px(208.) && target.right() <= viewport.width - margin,
+            "control clipped horizontally: {target:?}"
         );
         if target.top() >= top && target.bottom() <= bottom {
             return target;
@@ -1752,10 +1757,201 @@ fn run_sync_ui(
     });
 }
 
+mod sync_peer {
+    use bytes::Bytes;
+    use http::{Request, Response};
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+    };
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+        sync::oneshot,
+    };
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(super) struct Requests {
+        pub total: usize,
+        pub propfind: usize,
+        pub manifest_puts: usize,
+        pub puts: usize,
+        pub bucket_puts: usize,
+    }
+
+    #[derive(Default)]
+    pub(super) struct Peer {
+        pub counts: Requests,
+        pub files: HashMap<String, Vec<u8>>,
+    }
+
+    impl Peer {
+        pub fn respond(&mut self, request: Request<Bytes>) -> Response<Bytes> {
+            const BUCKET: &str = "/my-first-bucket";
+            let etag = |body: &[u8]| {
+                use sha2::{Digest, Sha256};
+                format!("\"{:x}\"", Sha256::digest(body))
+            };
+            let files = &mut self.files;
+            let method = request.method().as_str();
+            let path = request.uri().path();
+            let header = |name: &str| request.headers().get(name).map(|v| v.to_str().unwrap());
+            let s3 = path == BUCKET || path.starts_with("/my-first-bucket/");
+            self.counts.total += 1;
+            self.counts.propfind += usize::from(method == "PROPFIND");
+            self.counts.manifest_puts +=
+                usize::from(method == "PUT" && path == "/dav/MicaSync/manifest.json");
+            self.counts.puts += usize::from(method == "PUT");
+            self.counts.bucket_puts += usize::from(method == "PUT" && path == BUCKET);
+            let mut response = Response::builder();
+            let (status, reply) = if s3
+                && !header("authorization")
+                    .is_some_and(|auth| auth.starts_with("AWS4-HMAC-SHA256 Credential=access/"))
+            {
+                (403, b"<Error><Code>AccessDenied</Code></Error>".to_vec())
+            } else if s3 && method == "PUT" && path == BUCKET {
+                assert!(request.uri().query().is_none());
+                files.insert(path.into(), vec![]);
+                (200, vec![])
+            } else if s3 && !files.contains_key(BUCKET) {
+                (404, b"<Error><Code>NoSuchBucket</Code></Error>".to_vec())
+            } else if path == BUCKET {
+                assert_eq!(method, "GET");
+                let prefix = url::form_urlencoded::parse(request.uri().query().unwrap().as_bytes())
+                    .find(|(key, _)| key == "prefix")
+                    .unwrap()
+                    .1;
+                let mut xml = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
+                for (path, bytes) in files.iter() {
+                    if let Some(key) = path.strip_prefix("/my-first-bucket/")
+                        && key.starts_with(prefix.as_ref())
+                    {
+                        xml.push_str(&format!(
+                            "<Contents><Key>{key}</Key><Size>{}</Size></Contents>",
+                            bytes.len()
+                        ));
+                    }
+                }
+                xml.push_str("</ListBucketResult>");
+                (200, xml.into_bytes())
+            } else if !s3 && header("authorization") != Some("Basic dXNlcjpwYXNz") {
+                response = response.header("WWW-Authenticate", "Basic realm=\"MicaSync\"");
+                (401, vec![])
+            } else if !s3 && !path.starts_with("/dav/MicaSync/") {
+                (404, vec![])
+            } else {
+                match method {
+                    "MKCOL" if files.contains_key(path) => (405, vec![]),
+                    "MKCOL" => {
+                        files.insert(path.into(), vec![]);
+                        (201, vec![])
+                    }
+                    "PROPFIND" if files.contains_key(path) => {
+                        let mut xml = format!(
+                            "<multistatus xmlns='DAV:'><response><href>{path}</href><propstat><status>HTTP/1.1 200 OK</status><prop><resourcetype><collection/></resourcetype></prop></propstat></response>"
+                        );
+                        match header("depth") {
+                            Some("0") => {}
+                            Some("1") => {
+                                for (key, value) in files.iter() {
+                                    if let Some(name) = key.strip_prefix(path)
+                                        && !name.is_empty()
+                                        && !name.contains('/')
+                                    {
+                                        xml.push_str(&format!("<response><href>{name}</href><propstat><status>HTTP/1.1 200 OK</status><prop><getcontentlength>{}</getcontentlength><getetag>{}</getetag></prop></propstat></response>", value.len(), etag(value)));
+                                    }
+                                }
+                            }
+                            depth => panic!("unexpected PROPFIND depth {depth:?}"),
+                        }
+                        xml.push_str("</multistatus>");
+                        (207, xml.into_bytes())
+                    }
+                    "GET" if let Some(value) = files.get(path) => {
+                        response = response.header("ETag", etag(value));
+                        (200, value.clone())
+                    }
+                    "PUT"
+                        if header("if-none-match") == Some("*") && files.contains_key(path)
+                            || header("if-match").is_some_and(|tag| {
+                                files.get(path).map(|v| etag(v)).as_deref() != Some(tag)
+                            }) =>
+                    {
+                        (412, vec![])
+                    }
+                    "PUT" => {
+                        response = response.header("ETag", etag(request.body()));
+                        let replaced = files.insert(path.into(), request.body().to_vec()).is_some();
+                        (if replaced { 204 } else { 201 }, vec![])
+                    }
+                    "DELETE" if files.remove(path).is_some() => (204, vec![]),
+                    "GET" | "DELETE" | "PROPFIND" => (404, vec![]),
+                    _ => (405, vec![]),
+                }
+            };
+            response.status(status).body(reply.into()).unwrap()
+        }
+    }
+
+    pub async fn serve(
+        listener: TcpListener,
+        peer: Arc<Mutex<Peer>>,
+        mut stop: oneshot::Receiver<()>,
+    ) {
+        loop {
+            let socket = tokio::select! {
+                stopped = &mut stop => { stopped.unwrap(); return; }
+                client = listener.accept() => client.unwrap().0,
+            };
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            let mut words = line.split_ascii_whitespace();
+            let mut request = Request::builder()
+                .method(words.next().unwrap())
+                .uri(words.next().unwrap());
+            assert_eq!(words.next(), Some("HTTP/1.1"));
+            loop {
+                line.clear();
+                assert_ne!(
+                    socket.read_line(&mut line).await.unwrap(),
+                    0,
+                    "truncated headers"
+                );
+                if line == "\r\n" {
+                    break;
+                }
+                let (key, value) = line.split_once(':').unwrap();
+                request = request.header(key, value.trim());
+            }
+            let len = request
+                .headers_ref()
+                .unwrap()
+                .get("content-length")
+                .map_or(0, |size| size.to_str().unwrap().parse().unwrap());
+            let mut body = vec![0; len];
+            socket.read_exact(&mut body).await.unwrap();
+            let response = peer
+                .lock()
+                .unwrap()
+                .respond(request.body(body.into()).unwrap());
+            let mut head = format!(
+                "HTTP/1.1 {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                response.status(),
+                response.body().len()
+            );
+            for (key, value) in response.headers() {
+                head.push_str(&format!("{key}: {}\r\n", value.to_str().unwrap()));
+            }
+            head.push_str("\r\n");
+            socket.get_mut().write_all(head.as_bytes()).await.unwrap();
+            socket.get_mut().write_all(response.body()).await.unwrap();
+        }
+    }
+}
+
 #[test]
 fn sync_settings_inputs_buttons_pairing_and_modals_work_end_to_end() {
-    use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Mutex};
-
     use gpui_kit::{
         Focusable as _,
         component::input::{InputState, SelectAll},
@@ -1772,137 +1968,21 @@ fn sync_settings_inputs_buttons_pairing_and_modals_work_end_to_end() {
             workspace::{SyncTimelineState, SyncUiStatus},
         },
     };
-    use tokio::{
-        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-        net::TcpListener,
-        sync::oneshot,
-    };
-
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    struct Requests {
-        total: usize,
-        propfind: usize,
-        manifest_puts: usize,
-    }
-
-    async fn serve_dav(
-        listener: TcpListener,
-        requests: Arc<Mutex<Requests>>,
-        mut stop: oneshot::Receiver<()>,
-    ) {
-        let mut files = HashMap::<String, Vec<u8>>::new();
-        let etag = |body: &[u8]| {
-            use sha2::{Digest, Sha256};
-            format!("\"{:x}\"", Sha256::digest(body))
-        };
-        loop {
-            let socket = tokio::select! {
-                stopped = &mut stop => { stopped.unwrap(); return; }
-                client = listener.accept() => client.unwrap().0,
-            };
-            let mut socket = BufReader::new(socket);
-            let mut request = String::new();
-            socket.read_line(&mut request).await.unwrap();
-            let mut words = request.split_ascii_whitespace();
-            let (method, path) = (words.next().unwrap(), words.next().unwrap());
-            assert_eq!(words.next(), Some("HTTP/1.1"));
-            let mut headers = HashMap::new();
-            loop {
-                let mut line = String::new();
-                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0, "truncated headers");
-                if line == "\r\n" {
-                    break;
-                }
-                let (key, value) = line.split_once(':').unwrap();
-                headers.insert(key.to_ascii_lowercase(), value.trim().to_owned());
-            }
-            let header = |name: &str| headers.get(name).map(String::as_str);
-            let mut body = vec![0; header("content-length").unwrap_or("0").parse().unwrap()];
-            socket.read_exact(&mut body).await.unwrap();
-            {
-                let mut seen = requests.lock().unwrap();
-                seen.total += 1;
-                seen.propfind += usize::from(method == "PROPFIND");
-                seen.manifest_puts +=
-                    usize::from(method == "PUT" && path == "/dav/MicaSync/manifest.json");
-            }
-            let mut extra = String::new();
-            let (status, reply) = if header("authorization") != Some("Basic dXNlcjpwYXNz") {
-                extra = "WWW-Authenticate: Basic realm=\"MicaSync\"\r\n".into();
-                (401, vec![])
-            } else if !path.starts_with("/dav/MicaSync/") {
-                (404, vec![])
-            } else {
-                match method {
-                    "MKCOL" if files.contains_key(path) => (405, vec![]),
-                    "MKCOL" => {
-                        files.insert(path.into(), vec![]);
-                        (201, vec![])
-                    }
-                    "PROPFIND" if files.contains_key(path) => {
-                        let mut xml = format!(
-                            "<multistatus xmlns='DAV:'><response><href>{path}</href><propstat><status>HTTP/1.1 200 OK</status><prop><resourcetype><collection/></resourcetype></prop></propstat></response>"
-                        );
-                        match header("depth") {
-                            Some("0") => {}
-                            Some("1") => {
-                                for (key, value) in &files {
-                                    if let Some(name) = key.strip_prefix(path)
-                                        && !name.is_empty()
-                                        && !name.contains('/')
-                                    {
-                                        xml.push_str(&format!("<response><href>{name}</href><propstat><status>HTTP/1.1 200 OK</status><prop><getcontentlength>{}</getcontentlength><getetag>{}</getetag></prop></propstat></response>", value.len(), etag(value)));
-                                    }
-                                }
-                            }
-                            depth => panic!("unexpected PROPFIND depth {depth:?}"),
-                        }
-                        xml.push_str("</multistatus>");
-                        (207, xml.into_bytes())
-                    }
-                    "GET" if let Some(value) = files.get(path) => {
-                        extra = format!("ETag: {}\r\n", etag(value));
-                        (200, value.clone())
-                    }
-                    "PUT"
-                        if header("if-none-match") == Some("*") && files.contains_key(path)
-                            || header("if-match").is_some_and(|tag| {
-                                files.get(path).map(|v| etag(v)).as_deref() != Some(tag)
-                            }) =>
-                    {
-                        (412, vec![])
-                    }
-                    "PUT" => {
-                        extra = format!("ETag: {}\r\n", etag(&body));
-                        let replaced = files.insert(path.into(), body).is_some();
-                        (if replaced { 204 } else { 201 }, vec![])
-                    }
-                    "DELETE" if files.remove(path).is_some() => (204, vec![]),
-                    "GET" | "DELETE" | "PROPFIND" => (404, vec![]),
-                    _ => (405, vec![]),
-                }
-            };
-            let status = http::StatusCode::from_u16(status).unwrap();
-            let head = format!(
-                "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
-                reply.len()
-            );
-            socket.get_mut().write_all(head.as_bytes()).await.unwrap();
-            socket.get_mut().write_all(&reply).await.unwrap();
-        }
-    }
+    use std::{cell::RefCell, rc::Rc, sync::Mutex};
+    use sync_peer::{Peer, Requests};
+    use tokio::{net::TcpListener, sync::oneshot};
 
     async fn exercise(
         ui: &mut AsyncWindowContext,
         workspace: Entity<MicaWorkspace>,
         paths: AppPaths,
         endpoint: String,
-        requests: Arc<Mutex<Requests>>,
+        requests: Arc<Mutex<Peer>>,
     ) {
         use SyncProviderKind::{AliyunOss, GenericS3, GenericWebDav, TencentCos};
         const INPUTS: [&str; 8] =
             ["device", "endpoint", "prefix", "region", "bucket", "user", "secret", "password"];
-        let counts = || *requests.lock().unwrap();
+        let counts = || requests.lock().unwrap().counts;
         let states = Rc::new(RefCell::new(vec![SyncTimelineState::Uninitialized]));
         let (sync_cell, observation) = ui
             .update(|window, cx| {
@@ -2327,9 +2407,9 @@ fn sync_settings_inputs_buttons_pairing_and_modals_work_end_to_end() {
         tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
     let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
     let endpoint = format!("http://{}/dav/", listener.local_addr().unwrap());
-    let requests = Arc::new(Mutex::new(Requests::default()));
+    let requests = Arc::new(Mutex::new(Peer::default()));
     let (stop, stopped) = oneshot::channel();
-    let server = runtime.spawn(serve_dav(listener, requests.clone(), stopped));
+    let server = runtime.spawn(sync_peer::serve(listener, requests.clone(), stopped));
     run_sync_ui(
         gpui_kit::platform::headless(),
         paths,
@@ -2343,7 +2423,7 @@ fn sync_settings_inputs_buttons_pairing_and_modals_work_end_to_end() {
     runtime.block_on(server).unwrap();
 }
 
-async fn open_git_settings(
+async fn open_sync_settings(
     ui: &mut AsyncWindowContext,
     workspace: &Entity<MicaWorkspace>,
     paths: AppPaths,
@@ -2361,7 +2441,7 @@ async fn open_git_settings(
     view
 }
 
-async fn edit_git_input(
+async fn edit_sync_input(
     view: &Entity<SyncSettingsView>,
     name: &str,
     value: &str,
@@ -2381,6 +2461,276 @@ async fn edit_git_input(
     frame(ui).await;
     ui.update(|_, cx| assert_eq!(field.read(cx).value().as_ref(), value, "{name}"))
         .unwrap();
+}
+
+#[test]
+fn s3_auto_create_bucket_and_multi_provider_profile_switch() {
+    use mica_term_gpui::{
+        storage::store::{KEY_SYNC_CONFIG, KEY_SYNC_PROFILES},
+        sync::{
+            engine::cached_backend_secret_for,
+            model::{SyncConfig, SyncProviderKind::*, SyncSavedProfiles},
+        },
+        ui::workspace::SyncUiStatus,
+    };
+    use std::sync::Mutex;
+    use tokio::{net::TcpListener, sync::oneshot};
+
+    let dir = TestDirectory(
+        std::env::temp_dir().join(format!("mica-multi-sync-{}", uuid::Uuid::new_v4())),
+    );
+    let paths = AppPaths::from_root(&dir.0).unwrap();
+    let db_path = paths.db_path.clone();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    // A local path-style service stands in for s3.stored.cloud without public DNS.
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let dav = format!("{endpoint}/dav/");
+    let peer = Arc::new(Mutex::new(sync_peer::Peer::default()));
+    let (stop, stopped) = oneshot::channel();
+    let server = runtime.spawn(sync_peer::serve(listener, peer.clone(), stopped));
+    let credentials = Arc::new(MemoryCredentialStore::default());
+    run_sync_ui(
+        gpui_kit::platform::headless(),
+        paths,
+        &runtime,
+        credentials.clone(),
+        async move |ui, workspace, paths| {
+            let view = open_sync_settings(ui, &workspace, paths).await;
+            let button = |id: ElementId, ui: &mut AsyncWindowContext| sync_button(&view, id, ui);
+            let value = |name, cx: &App| view.read(cx).input(name).unwrap().read(cx).value();
+            let settled = |_: &mut Window, cx: &mut App| {
+                let ws = workspace.read(cx);
+                !matches!(ws.sync_status, SyncUiStatus::Syncing(_))
+                    && !ws.sync_timeline_state.is_loading()
+            };
+            let active_vault = |provider, cx: &App| {
+                let ws = workspace.read(cx);
+                assert_eq!(ws.last_sync_action_error, None);
+                assert!(ws.sync_config.enabled);
+                assert_eq!(ws.sync_config.provider, provider);
+                assert!(
+                    matches!(ws.sync_status, SyncUiStatus::Idle { revision: 1, .. }),
+                    "{:?}",
+                    ws.sync_status
+                );
+                ws.sync_config.vault_id.clone().unwrap()
+            };
+            button("sync-auto".into(), ui);
+            for (name, text) in [
+                ("endpoint", dav.as_str()),
+                ("prefix", "MicaSync"),
+                ("user", "user"),
+                ("secret", "pass"),
+                ("password", "dav-master"),
+            ] {
+                edit_sync_input(&view, name, text, ui).await;
+            }
+            button(("sync-scope", 2usize).into(), ui);
+            button("sync-save".into(), ui);
+            wait_for(ui, "WebDAV r1", settled).await;
+            let dav_vault = ui
+                .update(|_, cx| active_vault(JianguoyunWebDav, cx))
+                .unwrap();
+            edit_sync_input(&view, "password", "unsaved-draft", ui).await;
+            button(("sync-provider", 5usize).into(), ui);
+            frame(ui).await;
+            ui.update(|_, cx| {
+                assert_eq!(view.read(cx).draft_provider(), GenericS3);
+                for name in ["endpoint", "region", "bucket", "user", "secret", "password"] {
+                    assert!(value(name, cx).is_empty(), "{name}");
+                }
+                assert_eq!(value("prefix", cx).as_ref(), "MicaTerm");
+                assert!(view.read(cx).draft_path_style());
+                assert!(!view.read(cx).draft_scopes().snippets);
+            })
+            .unwrap();
+
+            for (name, text) in [
+                ("endpoint", endpoint.as_str()),
+                ("region", "us-east-1"),
+                ("bucket", "my-first-bucket"),
+                ("user", "access"),
+                ("secret", "secret-key"),
+            ] {
+                edit_sync_input(&view, name, text, ui).await;
+            }
+            button(("sync-scope", 2usize).into(), ui);
+            let before_probe = peer.lock().unwrap().counts.puts;
+            button("sync-probe".into(), ui);
+            wait_for(ui, "missing S3 bucket", |_, cx| !view.read(cx).probing()).await;
+            assert_eq!(peer.lock().unwrap().counts.puts, before_probe);
+            ui.update(|window, cx| {
+                let feedback = view.read(cx).probe_feedback();
+                assert!(matches!(feedback, Some(Ok(msg)) if msg.contains("尚不存在") && msg.contains("自动创建")), "{feedback:?}");
+                reveal(window, cx, |cx| {
+                    view.read(cx).button_bounds("sync-probe-bucket-warning").expect("amber missing-bucket banner")
+                });
+            }).unwrap();
+            edit_sync_input(&view, "password", "s3-master", ui).await;
+            button("sync-save".into(), ui);
+            wait_for(ui, "create bucket and sync S3 r1", settled).await;
+            assert_eq!(peer.lock().unwrap().counts.bucket_puts, 1);
+            let s3_status = ui
+                .update(|_, cx| {
+                    assert_ne!(active_vault(GenericS3, cx), dav_vault);
+                    assert!(view.read(cx).button_bounds("sync-reset-profile").is_none());
+                    workspace.read(cx).sync_status.clone()
+                })
+                .unwrap();
+
+            button(("sync-provider", 1usize).into(), ui);
+            frame(ui).await;
+            ui.update(|_, cx| {
+                for name in ["region", "bucket", "user", "secret", "password"] {
+                    assert!(value(name, cx).is_empty(), "{name}");
+                }
+            })
+            .unwrap();
+            for (name, text) in [
+                ("endpoint", dav.as_str()),
+                ("prefix", "MicaSync"),
+                ("user", "user"),
+                ("secret", "wrong-password"),
+                ("password", "candidate"),
+            ] {
+                edit_sync_input(&view, name, text, ui).await;
+            }
+            button("sync-save".into(), ui);
+            wait_for(ui, "candidate WebDAV authentication error", |_, cx| {
+                workspace.read(cx).last_sync_action_error.is_some()
+            })
+            .await;
+            ui.update(|_, cx| {
+                let ws = workspace.read(cx);
+                assert!(
+                    ws.last_sync_action_error
+                        .as_deref()
+                        .unwrap()
+                        .contains("401")
+                );
+                assert!(view.read(cx).last_error_from_save());
+                assert_eq!(ws.sync_config.provider, GenericS3);
+                assert_eq!(ws.sync_status, s3_status);
+                assert!(ws.saved_sync_profile(GenericWebDav).is_none());
+            })
+            .unwrap();
+
+            button(("sync-provider", 0usize).into(), ui);
+            frame(ui).await;
+            ui.update(|_, cx| {
+                for (name, text) in [
+                    ("endpoint", dav.as_str()),
+                    ("prefix", "MicaSync"),
+                    ("user", "user"),
+                    ("secret", "pass"),
+                    ("password", ""),
+                ] {
+                    assert_eq!(value(name, cx).as_ref(), text, "{name}");
+                }
+                assert!(!view.read(cx).draft_scopes().snippets);
+                assert!(!view.read(cx).last_error_from_save());
+                assert_eq!(
+                    view.read(cx)
+                        .input("password")
+                        .unwrap()
+                        .read(cx)
+                        .presentation()
+                        .placeholder()
+                        .as_str(),
+                    "本机已解锁，不换绑金库可留空"
+                );
+            })
+            .unwrap();
+            button("sync-save".into(), ui);
+            wait_for(ui, "switch back to the cached WebDAV vault", settled).await;
+            ui.update(|_, cx| assert_eq!(active_vault(JianguoyunWebDav, cx), dav_vault))
+                .unwrap();
+
+            button(("sync-provider", 5usize).into(), ui);
+            frame(ui).await;
+            ui.update(|window, cx| {
+                assert!(view.read(cx).button_bounds("sync-reset-profile").is_some());
+                assert_eq!(value("secret", cx).as_ref(), "secret-key");
+                assert!(view.read(cx).draft_scopes().snippets);
+                for ix in 0..10usize {
+                    reveal(window, cx, |cx| {
+                        view.read(cx).button_bounds(("sync-provider", ix)).unwrap()
+                    });
+                }
+            })
+            .unwrap();
+            peer.lock()
+                .unwrap()
+                .files
+                .retain(|key, _| !key.starts_with("/my-first-bucket"));
+            let before_loss = peer.lock().unwrap().counts.puts;
+            button("sync-probe".into(), ui);
+            wait_for(ui, "missing previously bound bucket", |_, cx| {
+                !view.read(cx).probing()
+            })
+            .await;
+            ui.update(|_, cx| {
+                assert!(matches!(view.read(cx).probe_feedback(), Some(Err(s)) if s.contains("恢复该存储桶")));
+                assert!(view.read(cx).button_bounds("sync-probe-bucket-warning").is_none());
+            }).unwrap();
+            edit_sync_input(&view, "password", "s3-master", ui).await;
+            button("sync-save".into(), ui);
+            wait_for(ui, "reject recreating the saved vault", settled).await;
+            ui.update(|_, cx| {
+                let ws = workspace.read(cx);
+                let error = ws.last_sync_action_error.as_deref().unwrap();
+                assert!(error.contains("NoSuchBucket"), "{error}");
+                assert_eq!(ws.sync_config.vault_id.as_ref(), Some(&dav_vault));
+            })
+            .unwrap();
+            assert_eq!(peer.lock().unwrap().counts.puts, before_loss);
+            button("sync-reset-profile".into(), ui);
+            frame(ui).await;
+            ui.update(|_, cx| {
+                let ws = workspace.read(cx);
+                assert!(ws.saved_sync_profile(GenericS3).is_none());
+                assert!(view.read(cx).button_bounds("sync-reset-profile").is_none());
+                for name in ["endpoint", "region", "bucket", "user", "secret", "password"] {
+                    assert!(value(name, cx).is_empty(), "{name}");
+                }
+                assert!(
+                    cached_backend_secret_for(credentials.as_ref(), GenericS3, false)
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(
+                    cached_backend_secret_for(credentials.as_ref(), JianguoyunWebDav, false)
+                        .unwrap()
+                        .unwrap()
+                        .password_or_secret_key,
+                    "pass"
+                );
+            })
+            .unwrap();
+        },
+    );
+    stop.send(()).unwrap();
+    runtime.block_on(server).unwrap();
+    let store = WorkspaceStore::open(db_path).unwrap();
+    let profiles = store
+        .read_kv_json::<SyncSavedProfiles>(KEY_SYNC_PROFILES)
+        .unwrap()
+        .unwrap();
+    let active = store
+        .read_kv_json::<SyncConfig>(KEY_SYNC_CONFIG)
+        .unwrap()
+        .unwrap();
+    assert!(active.enabled && active.provider == JianguoyunWebDav);
+    assert_eq!(
+        profiles.get(JianguoyunWebDav).unwrap().vault_id,
+        active.vault_id
+    );
+    assert!(profiles.get(GenericS3).is_none());
 }
 
 #[test]
@@ -2423,9 +2773,9 @@ fn git_settings_presets_credentials_and_ssh_key_dialog() {
         clipboard_platform::headless_with_clipboard(),
         paths,
         &runtime,
-        credentials,
+        credentials.clone(),
         async move |ui, ws, paths| {
-            let view = open_git_settings(ui, &ws, paths).await;
+            let view = open_sync_settings(ui, &ws, paths).await;
             let fields = [
                 "device", "endpoint", "prefix", "region", "bucket", "user", "secret", "password",
                 "branch", "web_base",
@@ -2477,10 +2827,11 @@ fn git_settings_presets_credentials_and_ssh_key_dialog() {
                 ("user", "other", "alice"),
                 ("web_base", "https://other.example", "https://github.com"),
             ] {
-                edit_git_input(&view, name, foreign, ui).await;
+                edit_sync_input(&view, "secret", "saved-pat", ui).await;
+                edit_sync_input(&view, name, foreign, ui).await;
                 ui.update(|_, cx| assert!(value("secret", cx).is_empty()))
                     .unwrap();
-                edit_git_input(&view, name, original, ui).await;
+                edit_sync_input(&view, name, original, ui).await;
                 ui.update(|_, cx| assert_eq!(value("secret", cx).as_ref(), "saved-pat"))
                     .unwrap();
             }
@@ -2507,7 +2858,7 @@ fn git_settings_presets_credentials_and_ssh_key_dialog() {
                 )
             })
             .await;
-            edit_git_input(
+            edit_sync_input(
                 &view,
                 "endpoint",
                 "ssh://git@local:2222/Org/It's%20Mine.git",
@@ -2596,6 +2947,28 @@ fn git_settings_presets_credentials_and_ssh_key_dialog() {
                 )
             })
             .unwrap();
+            sync_button(&view, ("sync-provider", 6usize), ui);
+            frame(ui).await;
+            sync_button(&view, "sync-reset-profile", ui);
+            frame(ui).await;
+            ui.update(|_, cx| {
+                let ws = ws.read(cx);
+                assert!(!ws.sync_config.has_configured_target());
+                assert!(ws.saved_sync_profile(GitHub).is_none());
+                for name in ["endpoint", "prefix", "user", "branch", "web_base", "secret"] {
+                    assert!(value(name, cx).is_empty(), "{name}");
+                }
+            })
+            .unwrap();
+            assert!(
+                mica_term_gpui::sync::engine::cached_backend_secret_for(
+                    credentials.as_ref(),
+                    GitHub,
+                    true
+                )
+                .unwrap()
+                .is_none()
+            );
         },
     );
 }
@@ -2642,7 +3015,7 @@ fn git_settings_pair_over_ssh_and_stop_public_http_push() {
                     .verify(&ssh_addr.ip().to_string(), ssh_addr.port(), &original)
                     .unwrap()
             };
-            let view = open_git_settings(ui, &ws, paths).await;
+            let view = open_sync_settings(ui, &ws, paths).await;
             let button = |id: ElementId, ui: &mut AsyncWindowContext| sync_button(&view, id, ui);
             let value = |name, cx: &App| view.read(cx).input(name).unwrap().read(cx).value();
             let settled = |_: &mut Window, cx: &mut App| {
@@ -2679,7 +3052,7 @@ fn git_settings_pair_over_ssh_and_stop_public_http_push() {
             button("sync-auto".into(), ui);
             button(("sync-provider", 9usize).into(), ui);
             frame(ui).await;
-            edit_git_input(&view, "endpoint", &endpoint, ui).await;
+            edit_sync_input(&view, "endpoint", &endpoint, ui).await;
             button("sync-ssh-generate".into(), ui);
             let public = ui
                 .update(|_, cx| {
@@ -2733,7 +3106,7 @@ fn git_settings_pair_over_ssh_and_stop_public_http_push() {
                 })
                 .unwrap();
             }
-            edit_git_input(&view, "password", "git-master", ui).await;
+            edit_sync_input(&view, "password", "git-master", ui).await;
             button("sync-save".into(), ui);
             wait_for(ui, "SSH r1 and timeline", settled).await;
             ui.update(|_, cx| check_pair(cx)).unwrap();
@@ -2751,7 +3124,7 @@ fn git_settings_pair_over_ssh_and_stop_public_http_push() {
                 assert_eq!(value("endpoint", cx).as_ref(), endpoint);
             })
             .await;
-            edit_git_input(&view, "endpoint", "ssh://git@foreign:2222/Org/Repo.git", ui).await;
+            edit_sync_input(&view, "endpoint", "ssh://git@foreign:2222/Org/Repo.git", ui).await;
             ui.update(|_, cx| assert!(view.read(cx).draft_ssh_public_key().is_none()))
                 .unwrap();
             button("sync-probe".into(), ui);
@@ -2760,7 +3133,7 @@ fn git_settings_pair_over_ssh_and_stop_public_http_push() {
             })
             .await;
             ui.update(|_, cx| assert!(matches!(view.read(cx).probe_feedback(), Some(Err(s)) if s.contains("请填写同步专用 SSH 私钥")))).unwrap();
-            edit_git_input(&view, "endpoint", &endpoint, ui).await;
+            edit_sync_input(&view, "endpoint", &endpoint, ui).await;
             ui.update(|_, cx| {
                 assert_eq!(view.read(cx).draft_ssh_public_key(), Some(public.as_str()))
             })
@@ -2786,9 +3159,9 @@ fn git_settings_pair_over_ssh_and_stop_public_http_push() {
 
             button(("sync-provider", 6usize).into(), ui);
             frame(ui).await;
-            edit_git_input(&view, "endpoint", &http_endpoint, ui).await;
-            edit_git_input(&view, "secret", "token", ui).await;
-            edit_git_input(&view, "password", "http-master", ui).await;
+            edit_sync_input(&view, "endpoint", &http_endpoint, ui).await;
+            edit_sync_input(&view, "secret", "token", ui).await;
+            edit_sync_input(&view, "password", "http-master", ui).await;
             button("sync-save".into(), ui);
             wait_for(ui, "private GitHub repository r1", settled).await;
             ui.update(|_, cx| check_pair(cx)).unwrap();

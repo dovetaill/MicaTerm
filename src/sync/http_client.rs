@@ -176,13 +176,25 @@ pub(super) fn check_relative_path(path: &str) -> Result<(), SyncError> {
 }
 
 /// Endpoint segments are already URL-escaped. Object keys and query values are raw UTF-8.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub struct NormalizedSyncTarget {
     base: String,
     key_prefix: String,
+    pub provider: SyncProviderKind,
+    pub bucket: String,
     pub region: String,
-    webdav: bool,
     jianguoyun: bool,
+}
+
+impl PartialEq for NormalizedSyncTarget {
+    fn eq(&self, other: &Self) -> bool {
+        // The normalized base already identifies the S3 bucket. WebDAV ignores that field.
+        self.provider == other.provider
+            && self.base == other.base
+            && self.key_prefix == other.key_prefix
+            && self.region == other.region
+            && self.jianguoyun == other.jianguoyun
+    }
 }
 
 pub fn is_same_sync_target(a: &SyncConfig, b: &SyncConfig) -> bool {
@@ -219,7 +231,6 @@ impl NormalizedSyncTarget {
     pub fn new(config: &SyncConfig) -> Result<Self, SyncError> {
         use SyncProviderKind::*;
         let provider = config.provider;
-        let webdav = provider.is_webdav();
         let prefix = config.remote_prefix.trim_matches('/');
         if provider == JianguoyunWebDav && prefix.trim().is_empty() {
             return Err(SyncError::Storage(
@@ -289,13 +300,16 @@ impl NormalizedSyncTarget {
                 .map_err(|e| SyncError::Storage(format!("存储桶域名无效：{e}")))?;
         }
         let mut base = url[..Position::BeforePath].to_owned();
-        for segment in url.path().trim_end_matches('/').split('/').skip(1) {
+        let path = url.path().trim_end_matches('/');
+        for segment in path.split('/').skip(1) {
             base.push('/');
             base.push_str(&encode_component(&decode_component(segment)?));
         }
         if path_style {
             base.push('/');
             base.push_str(&encode_component(bucket));
+        } else if path.is_empty() {
+            base.push('/');
         }
         let key_prefix = if prefix.is_empty() {
             String::new()
@@ -305,8 +319,9 @@ impl NormalizedSyncTarget {
         Ok(Self {
             base,
             key_prefix,
+            provider,
+            bucket: bucket.to_owned(),
             region,
-            webdav,
             jianguoyun,
         })
     }
@@ -322,7 +337,14 @@ impl NormalizedSyncTarget {
 
     fn uri(&self, key: &str, query: &[(&str, &str)]) -> Result<Uri, SyncError> {
         let segments: Vec<_> = key.split('/').collect();
-        let mut value = format!("{}/{}", self.base, encode_uri_path_segments(&segments));
+        let base = self.base.trim_end_matches('/');
+        Self::append_sorted_query(
+            format!("{base}/{}", encode_uri_path_segments(&segments)),
+            query,
+        )
+    }
+
+    fn append_sorted_query(mut value: String, query: &[(&str, &str)]) -> Result<Uri, SyncError> {
         let mut query: Vec<_> = query
             .iter()
             .map(|(k, v)| (encode_component(k), encode_component(v)))
@@ -344,7 +366,7 @@ impl NormalizedSyncTarget {
     }
 
     pub fn bucket_uri(&self, query: &[(&str, &str)]) -> Result<Uri, SyncError> {
-        self.uri("", query)
+        Self::append_sorted_query(self.base.clone(), query)
     }
 
     pub(super) fn s3_uri(
@@ -419,6 +441,7 @@ pub(super) fn child_text<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> 
 
 pub(super) enum HttpFailure {
     MissingObject(String),
+    BucketAlreadyOwnedByYou,
     UnsupportedCondition(String),
     Other(SyncError),
 }
@@ -433,6 +456,7 @@ impl From<HttpFailure> for SyncError {
     fn from(failure: HttpFailure) -> Self {
         match failure {
             HttpFailure::MissingObject(message) => Self::NotFound(message),
+            HttpFailure::BucketAlreadyOwnedByYou => Self::Storage("存储桶已归属当前账号".into()),
             HttpFailure::UnsupportedCondition(message) => Self::Storage(message),
             HttpFailure::Other(error) => error,
         }
@@ -449,7 +473,7 @@ impl HttpResponse {
             return Ok(());
         }
         let text = String::from_utf8_lossy(&self.body);
-        let xml = (!target.webdav
+        let xml = (!target.provider.is_webdav()
             && (text.trim_start().starts_with('<')
                 || self
                     .headers
@@ -482,9 +506,14 @@ impl HttpResponse {
         let message = format!("服务器返回 HTTP {} {code} {detail}", self.status);
         let status = self.status.as_u16();
         let error = match (status, code) {
+            (_, "NoSuchBucket") => SyncError::BucketNotFound(message),
+            (_, "BucketAlreadyOwnedByYou") => return Err(HttpFailure::BucketAlreadyOwnedByYou),
+            (_, "BucketAlreadyExists") => SyncError::Storage(format!(
+                "该存储桶名称已被其他账号占用（对象存储桶名全局唯一），请更换更具唯一性的名称：{message}"
+            )),
             (401 | 403, _)
             | (_, "SignatureDoesNotMatch" | "AccessDenied" | "InvalidAccessKeyId") => {
-                let hint = if target.jianguoyun && target.webdav {
+                let hint = if target.jianguoyun && target.provider.is_webdav() {
                     "坚果云鉴权失败：请使用「账户信息 -> 安全选项 -> 第三方应用管理」生成的应用密码，而非登录密码。"
                 } else {
                     ""
@@ -499,7 +528,7 @@ impl HttpResponse {
             (404, "" | "NoSuchKey" | "NotFound") => {
                 return Err(HttpFailure::MissingObject(message));
             }
-            (404, _) | (_, "NoSuchBucket") => SyncError::NotFound(message),
+            (404, _) => SyncError::NotFound(message),
             (501, "" | "NotImplemented" | "UnsupportedHeader") if condition_header => {
                 return Err(HttpFailure::UnsupportedCondition(message));
             }
@@ -762,6 +791,7 @@ mod tests {
         };
         assert!(is_same_sync_target(&a, &b));
         b.endpoint = a.endpoint.trim_end_matches('/').into();
+        b.bucket = "unused-webdav-field".into();
         assert!(is_same_sync_target(&a, &b));
         b.username_or_access_key = "another-user".into();
         assert!(!is_same_sync_target(&a, &b));
@@ -774,6 +804,8 @@ mod tests {
             ..a
         };
         let mut other = s3.clone();
+        other.bucket = " BUCKET ".into();
+        assert!(is_same_sync_target(&s3, &other));
         other.path_style = true;
         assert!(!is_same_sync_target(&s3, &other));
     }
@@ -842,6 +874,10 @@ mod tests {
                 let target = NormalizedSyncTarget::new(&c).unwrap();
                 assert_eq!(target.region, canonical_region);
                 assert_eq!(
+                    target.bucket_uri(&[]).unwrap().to_string(),
+                    format!("{expected}/")
+                );
+                assert_eq!(
                     target.object_uri("manifest.json").unwrap().to_string(),
                     format!("{expected}/manifest.json")
                 );
@@ -853,6 +889,12 @@ mod tests {
         c.region.clear();
         let target = NormalizedSyncTarget::new(&c).unwrap();
         assert_eq!(target.region, "us-east-1");
+        assert_eq!(
+            target
+                .bucket_uri(&[("prefix", "测/"), ("list-type", "2")])
+                .unwrap(),
+            "http://127.0.0.1:9000/base%2Fpart/mybkt-1250000000?list-type=2&prefix=%E6%B5%8B%2F"
+        );
         assert_eq!(
             target.object_uri("a ?%").unwrap().to_string(),
             "http://127.0.0.1:9000/base%2Fpart/mybkt-1250000000/%E6%B5%8B%E8%AF%95/a%20%3F%25"

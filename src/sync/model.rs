@@ -28,6 +28,34 @@ pub enum SyncProviderKind {
 }
 
 impl SyncProviderKind {
+    pub const ALL: [Self; 10] = [
+        Self::JianguoyunWebDav,
+        Self::GenericWebDav,
+        Self::TencentCos,
+        Self::AliyunOss,
+        Self::QiniuKodo,
+        Self::GenericS3,
+        Self::GitHub,
+        Self::GitLab,
+        Self::Gitee,
+        Self::GenericGit,
+    ];
+
+    pub fn storage_key(self) -> &'static str {
+        match self {
+            Self::JianguoyunWebDav => "jianguoyun_webdav",
+            Self::GenericWebDav => "generic_webdav",
+            Self::TencentCos => "tencent_cos",
+            Self::AliyunOss => "aliyun_oss",
+            Self::QiniuKodo => "qiniu_kodo",
+            Self::GenericS3 => "generic_s3",
+            Self::GitHub => "github",
+            Self::GitLab => "gitlab",
+            Self::Gitee => "gitee",
+            Self::GenericGit => "generic_git",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::JianguoyunWebDav => "坚果云 WebDAV",
@@ -143,6 +171,110 @@ impl Default for SyncConfig {
     }
 }
 
+impl SyncConfig {
+    pub fn reset_for_provider(&self, provider: SyncProviderKind) -> Self {
+        Self {
+            provider,
+            endpoint: provider.default_endpoint().into(),
+            region: String::new(),
+            bucket: String::new(),
+            remote_prefix: if provider.is_git() { "" } else { "MicaTerm" }.into(),
+            path_style: provider.default_path_style(),
+            username_or_access_key: String::new(),
+            git_branch: None,
+            git_web_base: None,
+            vault_id: None,
+            ..self.clone()
+        }
+    }
+
+    pub fn has_configured_target(&self) -> bool {
+        self.enabled
+            || self.vault_id.is_some()
+            || !self.username_or_access_key.trim().is_empty()
+            || self.endpoint.trim() != self.provider.default_endpoint()
+            || !self.bucket.trim().is_empty()
+            || self.git_branch.is_some()
+            || self.git_web_base.is_some()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncSavedProfile {
+    pub provider: SyncProviderKind,
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    pub remote_prefix: String,
+    pub path_style: bool,
+    pub username_or_access_key: String,
+    #[serde(default)]
+    pub git_branch: Option<String>,
+    #[serde(default)]
+    pub git_web_base: Option<String>,
+    #[serde(default)]
+    pub vault_id: Option<String>,
+    pub scopes: SyncScopeConfig,
+}
+
+impl SyncSavedProfile {
+    pub fn from_config(config: &SyncConfig) -> Self {
+        Self {
+            provider: config.provider,
+            endpoint: config.endpoint.clone(),
+            region: config.region.clone(),
+            bucket: config.bucket.clone(),
+            remote_prefix: config.remote_prefix.clone(),
+            path_style: config.path_style,
+            username_or_access_key: config.username_or_access_key.clone(),
+            git_branch: config.git_branch.clone(),
+            git_web_base: config.git_web_base.clone(),
+            vault_id: config.vault_id.clone(),
+            scopes: config.scopes.clone(),
+        }
+    }
+
+    pub fn apply_to_config(&self, base: &SyncConfig) -> SyncConfig {
+        SyncConfig {
+            provider: self.provider,
+            endpoint: self.endpoint.clone(),
+            region: self.region.clone(),
+            bucket: self.bucket.clone(),
+            remote_prefix: self.remote_prefix.clone(),
+            path_style: self.path_style,
+            username_or_access_key: self.username_or_access_key.clone(),
+            git_branch: self.git_branch.clone(),
+            git_web_base: self.git_web_base.clone(),
+            vault_id: self.vault_id.clone(),
+            scopes: self.scopes.clone(),
+            ..base.clone()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SyncSavedProfiles {
+    #[serde(default)]
+    pub by_provider: BTreeMap<String, SyncSavedProfile>,
+}
+
+impl SyncSavedProfiles {
+    pub fn get(&self, provider: SyncProviderKind) -> Option<&SyncSavedProfile> {
+        self.by_provider.get(provider.storage_key())
+    }
+
+    pub fn upsert_from_config(&mut self, config: &SyncConfig) {
+        self.by_provider.insert(
+            config.provider.storage_key().into(),
+            SyncSavedProfile::from_config(config),
+        );
+    }
+
+    pub fn remove(&mut self, provider: SyncProviderKind) -> Option<SyncSavedProfile> {
+        self.by_provider.remove(provider.storage_key())
+    }
+}
+
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct SyncBackendSecret {
     #[serde(default)]
@@ -188,6 +320,7 @@ pub enum SyncError {
         message: String,
     },
     PreconditionFailed,
+    BucketNotFound(String),
     NotFound(String),
     Network(String),
     Storage(String),
@@ -236,6 +369,7 @@ impl fmt::Display for SyncError {
                 Ok(())
             }
             Self::PreconditionFailed => f.write_str("远端并发写入条件冲突（远端状态已更新）"),
+            Self::BucketNotFound(msg) => write!(f, "未找到远端存储桶：{msg}"),
             Self::NotFound(msg) => write!(f, "未找到远端同步对象：{msg}"),
             Self::Network(msg) => write!(f, "云同步网络异常：{msg}"),
             Self::Storage(msg) => write!(f, "云同步存储错误：{msg}"),

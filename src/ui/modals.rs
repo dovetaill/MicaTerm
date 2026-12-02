@@ -4595,13 +4595,19 @@ struct SavedProviderSecret {
 }
 
 impl SavedProviderSecret {
-    fn load(ws: &MicaWorkspace) -> Result<Option<Self>, SyncError> {
-        Ok(
-            engine::cached_backend_secret(ws.credentials.as_ref())?.map(|secret| Self {
-                config: ws.sync_config.clone(),
-                secret,
-            }),
-        )
+    fn load_for(ws: &MicaWorkspace, provider: SyncProviderKind) -> Result<Option<Self>, SyncError> {
+        let Some(profile) = ws.saved_sync_profile(provider) else {
+            return Ok(None);
+        };
+        let secret = engine::cached_backend_secret_for(
+            ws.credentials.as_ref(),
+            provider,
+            provider == ws.sync_config.provider,
+        )?;
+        Ok(secret.map(|secret| Self {
+            config: profile.apply_to_config(&ws.sync_config),
+            secret,
+        }))
     }
 
     fn matches(&self, mut draft: SyncConfig) -> bool {
@@ -4640,6 +4646,7 @@ pub struct SyncSettingsView {
     probe_seq: u64,
     probing: bool,
     probe_feedback: Option<Result<String, String>>,
+    probe_bucket_missing: bool,
     last_error_from_save: bool,
     button_bounds: HashMap<ElementId, BoundsSlot>,
 }
@@ -4647,14 +4654,13 @@ pub struct SyncSettingsView {
 impl SyncSettingsView {
     fn new(workspace: Entity<MicaWorkspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let ws = workspace.read(cx);
-        let config = ws.sync_config.clone();
+        let config = ws
+            .saved_sync_profile(ws.sync_config.provider)
+            .map(|profile| profile.apply_to_config(&ws.sync_config))
+            .unwrap_or_else(|| ws.sync_config.clone());
         let observed_clear_seq = ws.sync_password_clear_seq;
         let load_timeline = ws.sync_timeline_state == SyncTimelineState::Uninitialized
             && (config.enabled || ws.paths.sync_backups_dir.exists());
-        let (saved_secret, probe_feedback) = match SavedProviderSecret::load(ws) {
-            Ok(saved) => (saved, None),
-            Err(err) => (None, Some(Err(err.to_string()))),
-        };
         let mut input = |value: &str, placeholder: &'static str, masked: bool| {
             cx.new(|cx| {
                 let mut state = InputState::new(window, cx)
@@ -4695,7 +4701,7 @@ impl SyncSettingsView {
             draft_provider: config.provider,
             draft_path_style: config.path_style,
             draft_scopes: config.scopes,
-            saved_secret,
+            saved_secret: None,
             secret_edited: false,
             ssh_key_edited: false,
             draft_ssh_private_key: None,
@@ -4705,10 +4711,12 @@ impl SyncSettingsView {
             observed_clear_seq,
             probe_seq: 0,
             probing: false,
-            probe_feedback,
+            probe_feedback: None,
+            probe_bucket_missing: false,
             last_error_from_save: false,
             button_bounds: HashMap::new(),
         };
+        view.reload_saved_secret(view.workspace.read(cx));
         view.refresh_saved_credentials(window, cx);
         view.sync_password_placeholder(window, cx);
         for field in [
@@ -4739,21 +4747,22 @@ impl SyncSettingsView {
             let ws = workspace.read(cx);
             if ws.sync_password_clear_seq != this.observed_clear_seq {
                 this.observed_clear_seq = ws.sync_password_clear_seq;
-                this.invalidate_probe();
-                this.draft_scopes = ws.sync_config.scopes.clone();
-                this.saved_secret = match SavedProviderSecret::load(ws) {
-                    Ok(saved) => saved,
-                    Err(err) => {
-                        this.probe_feedback = Some(Err(err.to_string()));
-                        None
-                    }
-                };
-                if this.draft_provider == ws.sync_config.provider
-                    && this.branch.read(cx).value().trim().is_empty()
-                    && let Some(branch) = ws.sync_config.git_branch.clone()
+                if ws.saved_sync_profile(this.draft_provider).is_none()
+                    && (!ws.sync_config.enabled || this.draft_provider != ws.sync_config.provider)
                 {
-                    this.branch
-                        .update(cx, |s, cx| s.set_value(branch, window, cx));
+                    this.select_provider(this.draft_provider, window, cx);
+                    return;
+                }
+                this.invalidate_probe();
+                this.reload_saved_secret(ws);
+                if this.draft_provider == ws.sync_config.provider {
+                    this.draft_scopes.clone_from(&ws.sync_config.scopes);
+                    if this.branch.read(cx).value().trim().is_empty()
+                        && let Some(branch) = ws.sync_config.git_branch.clone()
+                    {
+                        this.branch
+                            .update(cx, |s, cx| s.set_value(branch, window, cx));
+                    }
                 }
                 if let Some(saved) = &this.saved_secret {
                     if this.secret.read(cx).value().as_ref() == saved.secret.password_or_secret_key
@@ -4884,16 +4893,27 @@ impl SyncSettingsView {
             .map(|saved| &saved.secret)
     }
 
+    fn reload_saved_secret(&mut self, ws: &MicaWorkspace) {
+        self.saved_secret = match SavedProviderSecret::load_for(ws, self.draft_provider) {
+            Ok(saved) => saved,
+            Err(err) => {
+                self.probe_feedback = Some(Err(err.to_string()));
+                None
+            }
+        };
+    }
+
     fn refresh_saved_credentials(&mut self, window: &mut Window, cx: &mut App) {
         let saved = self.matching_saved_secret(cx);
-        if !self.secret_edited {
+        let changed_recipient = self.saved_secret.is_some() && saved.is_none();
+        if !self.secret_edited || changed_recipient {
             let token = saved.map_or("", |s| s.password_or_secret_key.as_str());
             if self.secret.read(cx).value().as_ref() != token {
                 self.secret
                     .update(cx, |s, cx| s.set_value(token.to_owned(), window, cx));
             }
         }
-        if !self.ssh_key_edited {
+        if !self.ssh_key_edited || changed_recipient {
             let pem = saved.and_then(|s| s.ssh_private_key_pem.as_ref());
             let pass = saved.and_then(|s| s.ssh_passphrase.as_ref());
             if self.draft_ssh_private_key.as_deref() != pem
@@ -4907,6 +4927,10 @@ impl SyncSettingsView {
                 self.draft_ssh_passphrase = pass;
                 self.draft_ssh_key_meta = meta;
             }
+        }
+        if changed_recipient {
+            self.secret_edited = false;
+            self.ssh_key_edited = false;
         }
     }
 
@@ -4926,12 +4950,19 @@ impl SyncSettingsView {
         secret
     }
 
+    fn bound_config_for_draft(ws: &MicaWorkspace, draft: &SyncConfig) -> Option<SyncConfig> {
+        ws.saved_sync_profile(draft.provider)
+            .filter(|profile| profile.vault_id.is_some())
+            .map(|profile| profile.apply_to_config(&ws.sync_config))
+            .filter(|saved| is_same_sync_target(saved, draft))
+    }
+
     fn desired_password_placeholder(&self, ws: &MicaWorkspace, cx: &App) -> &'static str {
-        let draft = self.draft_config(ws, cx);
-        if ws.sync_config.vault_id.is_none() || !is_same_sync_target(&ws.sync_config, &draft) {
-            "首次开启或接入已有金库必填"
-        } else if !engine::has_cached_master_key(&ws.sync_config, ws.credentials.as_ref())
-            || matches!(ws.sync_status, SyncUiStatus::Locked)
+        let Some(bound) = Self::bound_config_for_draft(ws, &self.draft_config(ws, cx)) else {
+            return "首次开启或接入已有金库必填";
+        };
+        if !engine::has_cached_master_key(&bound, ws.credentials.as_ref())
+            || (bound.provider == ws.sync_config.provider && ws.sync_status == SyncUiStatus::Locked)
         {
             "请输入当前同步主密码以解锁"
         } else {
@@ -4951,6 +4982,7 @@ impl SyncSettingsView {
         self.probe_seq = self.probe_seq.wrapping_add(1);
         self.probing = false;
         self.probe_feedback = None;
+        self.probe_bucket_missing = false;
     }
 
     fn select_provider(
@@ -4959,38 +4991,28 @@ impl SyncSettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.draft_provider == kind {
-            return;
-        }
         self.draft_provider = kind;
-        self.invalidate_probe();
-        let saved = self.workspace.read(cx).sync_config.clone();
         self.secret_edited = false;
         self.ssh_key_edited = false;
-        let (endpoint, user, branch, web_base) = if kind == saved.provider {
-            self.draft_path_style = saved.path_style;
-            for (field, value) in [
-                (&self.prefix, saved.remote_prefix),
-                (&self.region, saved.region),
-                (&self.bucket, saved.bucket),
-            ] {
-                field.update(cx, |s, cx| s.set_value(value, window, cx));
-            }
-            (
-                saved.endpoint,
-                saved.username_or_access_key,
-                saved.git_branch,
-                saved.git_web_base,
-            )
-        } else {
-            self.draft_path_style = kind.default_path_style();
-            (
-                kind.default_endpoint().to_owned(),
-                String::new(),
-                None,
-                None,
-            )
-        };
+        if self.last_error_from_save && self.workspace.read(cx).last_sync_action_error.is_some() {
+            self.workspace.update(cx, |ws, cx| {
+                ws.last_sync_action_error = None;
+                cx.notify();
+            });
+        }
+        self.last_error_from_save = false;
+        self.invalidate_probe();
+        self.submitted_password = None;
+        self.password
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        let ws = self.workspace.read(cx);
+        self.reload_saved_secret(ws);
+        let config = ws
+            .saved_sync_profile(kind)
+            .map(|profile| profile.apply_to_config(&ws.sync_config))
+            .unwrap_or_else(|| ws.sync_config.reset_for_provider(kind));
+        self.draft_path_style = config.path_style;
+        self.draft_scopes = config.scopes;
         self.prefix.update(cx, |s, cx| {
             s.set_placeholder(
                 if kind.is_git() {
@@ -5002,14 +5024,17 @@ impl SyncSettingsView {
                 cx,
             )
         });
-        for (field, value) in [(&self.branch, branch), (&self.web_base, web_base)] {
-            field.update(cx, |s, cx| {
-                s.set_value(value.unwrap_or_default(), window, cx)
-            });
+        for (field, value) in [
+            (&self.endpoint, config.endpoint),
+            (&self.prefix, config.remote_prefix),
+            (&self.region, config.region),
+            (&self.bucket, config.bucket),
+            (&self.user, config.username_or_access_key),
+            (&self.branch, config.git_branch.unwrap_or_default()),
+            (&self.web_base, config.git_web_base.unwrap_or_default()),
+        ] {
+            field.update(cx, |s, cx| s.set_value(value, window, cx));
         }
-        self.endpoint
-            .update(cx, |s, cx| s.set_value(endpoint, window, cx));
-        self.user.update(cx, |s, cx| s.set_value(user, window, cx));
         self.refresh_saved_credentials(window, cx);
         self.sync_password_placeholder(window, cx);
         cx.notify();
@@ -5060,14 +5085,14 @@ impl SyncSettingsView {
     }
 
     fn test_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.probe_seq = self.probe_seq.wrapping_add(1);
+        self.invalidate_probe();
         let seq = self.probe_seq;
         self.probing = true;
-        self.probe_feedback = None;
         cx.notify();
 
         let ws = self.workspace.read(cx);
         let config = self.draft_config(ws, cx);
+        let bound = Self::bound_config_for_draft(ws, &config).is_some();
         let secret = self.draft_secret(cx);
         let http = ws.sync_http.clone();
         let paths = ws.paths.clone();
@@ -5089,26 +5114,29 @@ impl SyncSettingsView {
             let result = job
                 .await
                 .map_err(engine::storage_error)
-                .and_then(|r| r)
-                .map(|outcome| match outcome {
-                    RemoteProbeOutcome::EmptyReady => {
-                        "连接成功，远端目录为空。保存后将创建加密金库。".into()
-                    }
-                    RemoteProbeOutcome::ExistingVault {
-                        vault_id,
-                        head_revision,
-                    } => format!(
-                        "连接成功，检测到已有金库 {} · r{head_revision}",
-                        vault_id.chars().take(8).collect::<String>()
-                    ),
-                })
-                .map_err(|err| err.to_string());
+                .and_then(|r| r);
             let _ = weak.update_in(cx, |this, window, cx| {
                 if this.probe_seq != seq {
                     return;
                 }
                 this.probing = false;
-                this.probe_feedback = Some(result);
+                this.probe_feedback = Some(match result {
+                    Ok(RemoteProbeOutcome::EmptyReady) => {
+                        Ok("连接成功，远端目录为空。保存后将创建加密金库。".into())
+                    }
+                    Ok(RemoteProbeOutcome::BucketMissing { bucket }) if bound => Err(format!(
+                        "远端存储桶「{bucket}」不存在，请检查桶名与地域，或在云端恢复该存储桶。"
+                    )),
+                    Ok(RemoteProbeOutcome::BucketMissing { bucket }) => {
+                        this.probe_bucket_missing = true;
+                        Ok(format!("端点返回存储桶「{bucket}」尚不存在：若为首次初始化，直接点击下方保存按钮将自动创建该存储桶；若要接入已有金库，请核对桶名与地域拼写。"))
+                    }
+                    Ok(RemoteProbeOutcome::ExistingVault { vault_id, head_revision }) => Ok(format!(
+                        "连接成功，检测到已有金库 {} · r{head_revision}",
+                        vault_id.chars().take(8).collect::<String>()
+                    )),
+                    Err(err) => Err(err.to_string()),
+                });
                 window.refresh();
                 cx.notify();
             });
@@ -5124,6 +5152,9 @@ impl Render for SyncSettingsView {
         let provider = self.draft_provider;
         let busy = matches!(ws.sync_status, SyncUiStatus::Syncing(_));
         let enabled = ws.sync_config.enabled;
+        let active = ws.sync_config.provider;
+        let switching_target =
+            enabled && !is_same_sync_target(&ws.sync_config, &self.draft_config(ws, cx));
         let bound = ws.sync_config.vault_id.as_deref();
         let (icon, _) = ws.sync_status.caption();
         let description = match &ws.sync_status {
@@ -5150,6 +5181,11 @@ impl Render for SyncSettingsView {
                     .unwrap_or_default();
                 format!("已同步 · r{revision}{time}")
             }
+        };
+        let description = if enabled {
+            format!("当前生效：{} · {description}", active.label())
+        } else {
+            description
         };
         let row = || h_flex().w_full().min_w_0().flex_wrap().gap_2();
         let card = |name| {
@@ -5280,28 +5316,27 @@ impl Render for SyncSettingsView {
                 ws.sync_config.poll_interval_secs.max(60)
             )));
 
-        let presets = [
-            JianguoyunWebDav,
-            GenericWebDav,
-            TencentCos,
-            AliyunOss,
-            QiniuKodo,
-            GenericS3,
-            GitHub,
-            GitLab,
-            Gitee,
-            GenericGit,
-        ];
-        let providers = row().children(presets.into_iter().enumerate().map(|(ix, kind)| {
-            let id = ("sync-provider", ix);
-            frame(id.into()).child(
-                choice_button(id, provider == kind, cx)
-                    .label(kind.label())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_provider(kind, window, cx)
-                    })),
-            )
-        }));
+        let providers = row().children(SyncProviderKind::ALL.into_iter().enumerate().map(
+            |(ix, kind)| {
+                let id = ("sync-provider", ix);
+                let label = if enabled && active == kind {
+                    format!("{} · 生效", kind.label())
+                } else if ws.saved_sync_profile(kind).is_some() {
+                    format!("{} · 已存", kind.label())
+                } else {
+                    kind.label().to_owned()
+                };
+                frame(id.into()).child(
+                    choice_button(id, provider == kind, cx)
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.draft_provider != kind {
+                                this.select_provider(kind, window, cx);
+                            }
+                        })),
+                )
+            },
+        ));
         let scopes = [
             ("主机与分组（含密码与内联私钥）", self.draft_scopes.hosts),
             ("身份与 SSH 密钥库", self.draft_scopes.keychain),
@@ -5311,14 +5346,26 @@ impl Render for SyncSettingsView {
         let webdav = provider.is_webdav();
         let s3 = provider.is_s3();
         let feedback = match &self.probe_feedback {
-            Some(Ok(msg)) => Some(
-                hint(msg)
-                    .px_3()
-                    .py_1p5()
-                    .rounded(cx.theme().radius)
-                    .bg(cx.theme().success.opacity(0.14))
-                    .text_color(cx.theme().success),
-            ),
+            Some(Ok(msg)) => {
+                let (banner, color) = if self.probe_bucket_missing {
+                    (
+                        frame("sync-probe-bucket-warning".into()),
+                        cx.theme().warning,
+                    )
+                } else {
+                    (div(), cx.theme().success)
+                };
+                Some(
+                    banner
+                        .text_xs()
+                        .px_3()
+                        .py_1p5()
+                        .rounded(cx.theme().radius)
+                        .bg(color.opacity(0.14))
+                        .text_color(color)
+                        .child(msg.clone()),
+                )
+            }
             Some(Err(msg)) => Some(error_banner_el(msg.clone(), cx)),
             None if !enabled || self.last_error_from_save => ws
                 .last_sync_action_error
@@ -5462,6 +5509,8 @@ impl Render for SyncSettingsView {
                 .child(field_block(
                     if webdav {
                         "WebDAV 服务地址"
+                    } else if provider == GenericS3 {
+                        "自定义 Endpoint（如 https://s3.stored.cloud，无需附带桶名；留空按地域生成 AWS 地址）"
                     } else {
                         "自定义 Endpoint（选填，留空按地域自动生成）"
                     },
@@ -5525,6 +5574,22 @@ impl Render for SyncSettingsView {
                         cx.notify();
                     }))))
             }))
+            .when(switching_target, |el| {
+                let text = if provider != active {
+                    format!(
+                        "当前生效同步源为「{}」。保存后将切换以「{}」为唯一同步源（原「{}」配置与凭据仍保留在本机，可随时切回）。",
+                        active.label(),
+                        provider.label(),
+                        active.label()
+                    )
+                } else {
+                    format!(
+                        "当前生效同步源为「{}」。保存后将更新此预设指向新的远端目标并以新目标为准。",
+                        active.label()
+                    )
+                };
+                el.child(hint(&text))
+            })
             .child(row()
                 .child(frame("sync-probe".into()).child(
                     small_button("sync-probe").label(if self.probing { "测试中…" } else { "测试连接" })
@@ -5534,7 +5599,13 @@ impl Render for SyncSettingsView {
                 ))
                 .child(frame("sync-save".into()).child(
                     small_button("sync-save").primary()
-                        .label(if enabled { "保存配置并立即同步" } else { "保存并开启云同步" })
+                        .label(if enabled && provider != active {
+                            format!("切换至 {} 并立即同步", provider.label())
+                        } else if enabled {
+                            "保存配置并立即同步".into()
+                        } else {
+                            "保存并开启云同步".into()
+                        })
                         .disabled(busy).on_click(cx.listener(|this, _, window, cx| {
                             this.invalidate_probe();
                             this.last_error_from_save = true;
@@ -5545,7 +5616,20 @@ impl Render for SyncSettingsView {
                             this.workspace.update(cx, |ws, cx| ws.pair_sync(config, secret, password, window, cx));
                             cx.notify();
                         })),
-                )))
+                ))
+                .when(
+                    ws.saved_sync_profile(provider).is_some() && !(enabled && active == provider),
+                    |row| row.child(frame("sync-reset-profile".into()).child(
+                        small_button("sync-reset-profile")
+                            .label("清除此预设已存配置")
+                            .disabled(busy || self.probing)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.workspace.update(cx, |ws, cx| {
+                                    ws.reset_saved_sync_profile(provider, window, cx)
+                                });
+                            })),
+                    )),
+                ))
             .children(feedback);
 
         let history = card("时间节点历史快照")

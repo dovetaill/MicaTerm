@@ -22,6 +22,7 @@ pub const KEY_SNIPPETS: &str = "snippets_v1";
 const KEY_RECENT_HOSTS: &str = "recent_host_ids_v1";
 pub const KEY_SETTINGS: &str = "app_settings_v1";
 pub const KEY_SYNC_CONFIG: &str = "sync_config_v1";
+pub const KEY_SYNC_PROFILES: &str = "sync_profiles_v1";
 pub const KEY_SYNC_META: &str = "sync_meta_v1";
 
 #[derive(Debug, Clone)]

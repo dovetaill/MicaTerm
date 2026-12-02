@@ -36,13 +36,19 @@ use gpui_kit::{
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
-use crate::storage::store::{KEY_SYNC_CONFIG, KEY_SYNC_META};
+use crate::storage::store::{KEY_SYNC_CONFIG, KEY_SYNC_META, KEY_SYNC_PROFILES};
 use crate::sync::{
     engine::{self, RestoreMode, SnapshotListItem, SnapshotSource, SyncRound, SyncRoundOutcome},
     http_client::{SyncHttpClient, is_same_sync_target},
-    local_store::{LocalSyncMeta, LocalSyncState, apply_merged_payload_to_local, extract_local_sync_state},
+    local_store::{
+        LocalSyncMeta, LocalSyncState, apply_merged_payload_to_local, extract_local_sync_state,
+        load_or_migrate_sync_profiles,
+    },
     merge::merge_vault_payloads,
-    model::{SyncBackendSecret, SyncConfig, SyncError, SyncSnapshotBundle, SyncVaultPayload},
+    model::{
+        SyncBackendSecret, SyncConfig, SyncError, SyncProviderKind, SyncSavedProfile,
+        SyncSavedProfiles, SyncSnapshotBundle, SyncVaultPayload,
+    },
 };
 
 use crate::domain::{
@@ -1141,6 +1147,7 @@ enum SyncOperation<C = SyncActionCallback> {
 pub struct MicaWorkspace {
     pub paths: AppPaths,
     pub sync_config: SyncConfig,
+    pub sync_profiles: SyncSavedProfiles,
     sync_meta: LocalSyncMeta,
     pub snippets_initialized: bool,
     local_mutation_seq: u64,
@@ -1347,13 +1354,19 @@ impl MicaWorkspace {
 
         let config = store.read_kv_json::<SyncConfig>(KEY_SYNC_CONFIG);
         let meta = store.read_kv_json::<LocalSyncMeta>(KEY_SYNC_META);
-        let read_errors = [config.as_ref().err(), meta.as_ref().err()]
+        let mut read_errors = [config.as_ref().err(), meta.as_ref().err()]
             .into_iter()
             .flatten()
             .map(|err| format!("{err:#}"))
             .collect::<Vec<_>>();
         let sync_config = config.ok().flatten().unwrap_or_default();
         let sync_meta = meta.ok().flatten().unwrap_or_default();
+        let sync_profiles =
+            load_or_migrate_sync_profiles(&store, credentials.as_ref(), &sync_config)
+                .unwrap_or_else(|err| {
+                    read_errors.push(format!("{err:#}"));
+                    SyncSavedProfiles::default()
+                });
         let sync_status = if !read_errors.is_empty() {
             SyncUiStatus::Error(format!("读取本机同步配置失败：{}", read_errors.join("；")))
         } else if sync_config.enabled {
@@ -1371,6 +1384,7 @@ impl MicaWorkspace {
         let mut workspace = Self {
             paths,
             sync_config,
+            sync_profiles,
             sync_meta,
             sync_status,
             snippets_initialized: snap.snippets_initialized,
@@ -1441,6 +1455,58 @@ impl MicaWorkspace {
         window.defer(cx, move |window, cx| {
             open_settings_modal_at(workspace, paths, SettingsTab::Sync, window, cx);
         });
+    }
+
+    pub fn saved_sync_profile(&self, provider: SyncProviderKind) -> Option<SyncSavedProfile> {
+        if provider == self.sync_config.provider && self.sync_config.has_configured_target() {
+            Some(SyncSavedProfile::from_config(&self.sync_config))
+        } else {
+            self.sync_profiles.get(provider).cloned()
+        }
+    }
+
+    pub(super) fn reset_saved_sync_profile(
+        &mut self,
+        provider: SyncProviderKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.sync_config.provider == provider;
+        if self.sync_in_flight || (self.sync_config.enabled && current) {
+            return;
+        }
+        let mut next_profiles = self.sync_profiles.clone();
+        next_profiles.remove(provider);
+        let next_config = current.then(|| self.sync_config.reset_for_provider(provider));
+        let reset = (|| -> anyhow::Result<()> {
+            let profiles = serde_json::to_vec(&next_profiles)?;
+            let config = next_config.as_ref().map(serde_json::to_vec).transpose()?;
+            let mut writes = vec![(KEY_SYNC_PROFILES, Some(profiles.as_slice()))];
+            if let Some(bytes) = &config {
+                writes.push((KEY_SYNC_CONFIG, Some(bytes.as_slice())));
+            }
+            // Keep the profile available for retry until its credential has been removed.
+            engine::delete_backend_secret_for(self.credentials.as_ref(), provider, current)?;
+            self.store.commit_kv_batch(&writes)
+        })();
+        if let Err(err) = reset {
+            window.push_notification(
+                Notification::error(format!("清除同步配置失败：{err:#}")),
+                cx,
+            );
+            return;
+        }
+        self.sync_profiles = next_profiles;
+        if let Some(config) = next_config {
+            self.sync_config = config;
+        }
+        self.sync_password_clear_seq = self.sync_password_clear_seq.wrapping_add(1);
+        window.push_notification(
+            Notification::success(format!("已清除「{}」已保存的同步配置", provider.label())),
+            cx,
+        );
+        window.refresh();
+        cx.notify();
     }
 
     fn start_sync_poll(&mut self, startup: bool, cx: &mut Context<Self>) {
@@ -1638,21 +1704,31 @@ impl MicaWorkspace {
         &mut self,
         err: &SyncError,
         is_pair: bool,
+        previous_status: Option<SyncUiStatus>,
         has_callback: bool,
-        manual: bool,
-        window: Option<&mut Window>,
+        notify_window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if manual && !has_callback && let Some(window) = window {
+        if !has_callback && let Some(window) = notify_window {
             window.push_notification(Notification::error(err.to_string()), cx);
         }
         if !has_callback {
             self.last_sync_action_error = Some(err.to_string());
         }
-        self.sync_status = if !self.sync_config.enabled {
-            SyncUiStatus::Disabled
-        } else {
-            match err {
+        self.sync_status = match previous_status {
+            Some(SyncUiStatus::Syncing(_)) => {
+                if engine::has_cached_master_key(&self.sync_config, self.credentials.as_ref()) {
+                    SyncUiStatus::Idle {
+                        last_sync_ms: None,
+                        revision: self.sync_meta.last_revision,
+                    }
+                } else {
+                    SyncUiStatus::Locked
+                }
+            }
+            Some(status) => status,
+            None if !self.sync_config.enabled => SyncUiStatus::Disabled,
+            None => match err {
                 SyncError::MissingMasterKey | SyncError::InvalidMasterPassword
                     if !(is_pair
                         && engine::has_cached_master_key(
@@ -1663,7 +1739,7 @@ impl MicaWorkspace {
                     SyncUiStatus::Locked
                 }
                 _ => SyncUiStatus::Error(err.to_string()),
-            }
+            },
         };
         cx.notify();
     }
@@ -1705,9 +1781,21 @@ impl MicaWorkspace {
         let is_pair = matches!(operation, SyncOperation::Pair(..));
         let refresh_history = is_pair || matches!(operation, SyncOperation::Rotate(..));
         let same_target = is_pair && is_same_sync_target(&self.sync_config, &config);
-        if same_target {
+        let require_existing_manifest = if same_target {
             config.vault_id.clone_from(&self.sync_config.vault_id);
-        }
+            self.sync_config.enabled && config.vault_id.is_some()
+        } else if is_pair
+            && let Some(saved) = self.saved_sync_profile(config.provider)
+            && is_same_sync_target(&saved.apply_to_config(&self.sync_config), &config)
+        {
+            config.vault_id = saved.vault_id;
+            config.vault_id.is_some()
+        } else {
+            false
+        };
+        let previous_status = self.sync_status.clone();
+        let active_status =
+            (is_pair && !same_target && self.sync_config.enabled).then_some(previous_status);
         if is_pair && !same_target {
             self.sync_epoch = self.sync_epoch.wrapping_add(1);
             if self.sync_timeline_state.is_loading() {
@@ -1715,8 +1803,6 @@ impl MicaWorkspace {
             }
         }
         let op_epoch = self.sync_epoch;
-        let require_existing_manifest =
-            same_target && self.sync_config.enabled && config.vault_id.is_some();
         let meta_vault_id = self.sync_meta.vault_id.clone();
         let now = chrono::Utc::now().timestamp_millis();
         let mut clean_meta = LocalSyncMeta::default();
@@ -1733,9 +1819,9 @@ impl MicaWorkspace {
                 self.report_sync_error(
                     &err,
                     is_pair,
+                    active_status,
                     has_callback,
-                    manual,
-                    window.as_deref_mut(),
+                    window.as_deref_mut().filter(|_| manual),
                     cx,
                 );
                 if let (Some(done), Some(window)) = (on_done, window) {
@@ -1843,11 +1929,20 @@ impl MicaWorkspace {
                                 let clean = clean_before
                                     .filter(|_| ws.sync_meta.vault_id != config.vault_id);
                                 let new_meta = clean.as_ref().map(|_| clean_meta);
+                                let next_profiles = is_pair.then(|| {
+                                    let mut profiles = ws.sync_profiles.clone();
+                                    if ws.sync_config.has_configured_target() {
+                                        profiles.upsert_from_config(&ws.sync_config);
+                                    }
+                                    profiles.upsert_from_config(&config);
+                                    profiles
+                                });
                                 warnings.extend(ws.apply_sync_result(
                                     clean.as_deref().unwrap_or(&before),
                                     new_meta,
                                     edited,
                                     &config,
+                                    next_profiles.as_ref(),
                                     &c.bundle.payload,
                                     Some(&c.bundle),
                                     &c.keys,
@@ -1856,6 +1951,9 @@ impl MicaWorkspace {
                                     window,
                                     cx,
                                 )?);
+                                if let Some(profiles) = next_profiles {
+                                    ws.sync_profiles = profiles;
+                                }
                                 warnings.extend(
                                     c.prune_error
                                         .map(|err| format!("同步已提交，历史清理失败：{err}")),
@@ -1867,6 +1965,7 @@ impl MicaWorkspace {
                                     None,
                                     edited,
                                     &config,
+                                    None,
                                     &r.payload,
                                     r.head.as_ref(),
                                     &r.keys,
@@ -1892,9 +1991,9 @@ impl MicaWorkspace {
                             ws.report_sync_error(
                                 &err,
                                 is_pair,
+                                active_status,
                                 has_callback,
-                                manual || queued_manual,
-                                Some(window),
+                                (manual || queued_manual).then_some(&mut *window),
                                 cx,
                             );
                             window.refresh();
@@ -1970,6 +2069,7 @@ impl MicaWorkspace {
         mut new_vault_meta: Option<LocalSyncMeta>,
         edited: bool,
         config: &SyncConfig,
+        profiles: Option<&SyncSavedProfiles>,
         target: &SyncVaultPayload,
         confirmed: Option<&SyncSnapshotBundle>,
         keys: &crate::sync::crypto::SyncSubkeys,
@@ -2010,6 +2110,7 @@ impl MicaWorkspace {
             live,
             &outcome,
             config,
+            profiles,
             meta,
             keys,
             confirmed,
@@ -2086,8 +2187,8 @@ impl MicaWorkspace {
                 self.report_sync_error(
                     &engine::storage_error(err),
                     false,
+                    None,
                     false,
-                    true,
                     Some(window),
                     cx,
                 )

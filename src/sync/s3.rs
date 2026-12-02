@@ -13,8 +13,10 @@ use super::{
         DEFAULT_TIMEOUT, HttpFailure, HttpResponse, NormalizedSyncTarget, SyncHttpClient,
         child_text, xml_document,
     },
-    model::SyncError,
+    model::{SyncError, SyncProviderKind},
 };
+
+const PUT_SUCCESS: &[StatusCode] = &[StatusCode::OK, StatusCode::CREATED, StatusCode::NO_CONTENT];
 
 pub struct SignedS3Request {
     pub uri: Uri,
@@ -38,6 +40,7 @@ pub fn sign_s3_v4_request(
     query: &[(&str, &str)],
     body: &[u8],
     condition: &PutCondition,
+    extra_headers: &[(HeaderName, HeaderValue)],
     credentials: (&str, &str),
     now: DateTime<Utc>,
 ) -> Result<SignedS3Request, SyncError> {
@@ -61,6 +64,12 @@ pub fn sign_s3_v4_request(
         ),
     ];
     headers.extend(condition.header()?);
+    for (name, value) in extra_headers {
+        if *name == header::AUTHORIZATION || headers.iter().any(|(existing, _)| existing == name) {
+            return Err(SyncError::Storage(format!("S3 签名头重复：{name}")));
+        }
+        headers.push((name.clone(), value.clone()));
+    }
     headers.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
     let signed = headers
         .iter()
@@ -103,6 +112,36 @@ pub fn sign_s3_v4_request(
     })
 }
 
+fn create_bucket_payload(target: &NormalizedSyncTarget) -> (Bytes, Vec<(HeaderName, HeaderValue)>) {
+    let region = &target.region;
+    if matches!(
+        target.provider,
+        SyncProviderKind::GenericS3 | SyncProviderKind::QiniuKodo
+    ) && !region.is_empty()
+        && !region.eq_ignore_ascii_case("us-east-1")
+        && !region.eq_ignore_ascii_case("auto")
+    {
+        let escaped_region = region
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+            .replace('\'', "&apos;");
+        let xml = format!(
+            r#"<CreateBucketConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><LocationConstraint>{escaped_region}</LocationConstraint></CreateBucketConfiguration>"#
+        );
+        (
+            Bytes::from(xml),
+            vec![(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/xml"),
+            )],
+        )
+    } else {
+        (Bytes::new(), Vec::new())
+    }
+}
+
 pub struct S3Backend {
     target: NormalizedSyncTarget,
     http: SyncHttpClient,
@@ -132,6 +171,7 @@ impl S3Backend {
         query: &[(&str, &str)],
         body: Bytes,
         condition: &PutCondition,
+        extra_headers: &[(HeaderName, HeaderValue)],
     ) -> Result<HttpResponse, SyncError> {
         let signed = sign_s3_v4_request(
             &self.target,
@@ -140,6 +180,7 @@ impl S3Backend {
             query,
             &body,
             condition,
+            extra_headers,
             (&self.access_key, &self.secret_key),
             Utc::now(),
         )?;
@@ -153,6 +194,30 @@ impl S3Backend {
         Ok(())
     }
 
+    pub(super) async fn create_bucket(&self) -> Result<(), SyncError> {
+        let (body, headers) = create_bucket_payload(&self.target);
+        let response = match self
+            .request(Method::PUT, None, &[], body, &PutCondition::Any, &headers)
+            .await
+        {
+            Ok(response) => response,
+            Err(err @ SyncError::Network(_)) => {
+                return self.ensure_ready().await.map_err(|_| err);
+            }
+            Err(err) => return Err(err),
+        };
+        match response.require(&self.target, PUT_SUCCESS) {
+            Ok(()) | Err(HttpFailure::BucketAlreadyOwnedByYou) => Ok(()),
+            Err(HttpFailure::Other(SyncError::AuthFailed(msg))) => {
+                Err(SyncError::AuthFailed(format!(
+                    "存储桶「{}」不存在，且自动创建存储桶被拒绝（请确认密钥具备 CreateBucket 权限，或该桶名未被其他账号占用）：{msg}",
+                    self.target.bucket
+                )))
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
     pub async fn get_object(
         &self,
         rel_path: &str,
@@ -163,6 +228,7 @@ impl S3Backend {
             &[],
             Bytes::new(),
             &PutCondition::Any,
+            &[],
         )
         .await?
         .object(&self.target)
@@ -175,12 +241,9 @@ impl S3Backend {
         cond: &PutCondition,
     ) -> Result<Option<String>, HttpFailure> {
         let response = self
-            .request(Method::PUT, Some(rel_path), &[], body, cond)
+            .request(Method::PUT, Some(rel_path), &[], body, cond, &[])
             .await?;
-        response.require(
-            &self.target,
-            &[StatusCode::OK, StatusCode::CREATED, StatusCode::NO_CONTENT],
-        )?;
+        response.require(&self.target, PUT_SUCCESS)?;
         Ok(response.etag()?)
     }
 
@@ -200,6 +263,7 @@ impl S3Backend {
             &[],
             Bytes::new(),
             &PutCondition::Any,
+            &[],
         )
         .await?
         .deleted(&self.target, &[StatusCode::OK, StatusCode::NO_CONTENT])
@@ -227,7 +291,14 @@ impl S3Backend {
                 query.push(("continuation-token", t));
             }
             let response = self
-                .request(Method::GET, None, &query, Bytes::new(), &PutCondition::Any)
+                .request(
+                    Method::GET,
+                    None,
+                    &query,
+                    Bytes::new(),
+                    &PutCondition::Any,
+                    &[],
+                )
                 .await?;
             response.require(&self.target, &[StatusCode::OK])?;
             let doc = xml_document(&response.body)?;
@@ -288,8 +359,8 @@ mod tests {
     use super::*;
     use crate::sync::{
         backend::build_sync_client,
-        http_client::test_http::{Server, reply},
-        model::{SyncBackendSecret, SyncConfig, SyncProviderKind},
+        http_client::test_http::{DropResponse, Server, reply},
+        model::{SyncBackendSecret, SyncConfig},
     };
     use http::{Request, Response};
     use std::sync::{Arc, Mutex};
@@ -326,10 +397,15 @@ mod tests {
             &[("prefix", "J"), ("max-keys", "2")],
             &[],
             &PutCondition::Any,
+            &[],
             (AK, SK),
             now,
         )
         .unwrap();
+        assert_eq!(
+            signed.uri.to_string(),
+            "https://examplebucket.s3.amazonaws.com/?max-keys=2&prefix=J"
+        );
         let names = "host;x-amz-content-sha256;x-amz-date";
         assert_eq!(
             signed.canonical_request,
@@ -358,6 +434,31 @@ mod tests {
             )
         );
 
+        let stored = SyncConfig {
+            bucket: "my-first-bucket".into(),
+            ..config("https://s3.stored.cloud")
+        };
+        let signed = sign_s3_v4_request(
+            &NormalizedSyncTarget::new(&stored).unwrap(),
+            &Method::PUT,
+            None,
+            &[],
+            &[],
+            &PutCondition::Any,
+            &[],
+            (AK, SK),
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            signed.uri.to_string(),
+            "https://s3.stored.cloud/my-first-bucket"
+        );
+        assert_eq!(
+            authorization(&signed).split_once(",Signature=").unwrap().1,
+            "15a5da993256ecec52991b2723bed33ef08868c557043d6315bc62cd3a5e941d"
+        );
+
         let signed = sign_s3_v4_request(
             &NormalizedSyncTarget::new(&config("http://127.0.0.1:9000")).unwrap(),
             &Method::PUT,
@@ -365,6 +466,7 @@ mod tests {
             &[("z", "/"), ("a", "z"), ("a", "中"), ("a", " ")],
             br#"{"hello":"world"}"#,
             &PutCondition::IfMatch("\"v1\"".into()),
+            &[],
             (AK, SK),
             now,
         )
@@ -391,7 +493,7 @@ mod tests {
     }
 
     // Verify the received request independently of the client's normalized target and signer.
-    fn valid_signature(r: &Request<Bytes>) -> bool {
+    fn valid_signature(r: &Request<Bytes>, region: &str) -> bool {
         let h = r.headers();
         assert!(
             !h.contains_key("x-amz-checksum-crc32") && !h.contains_key(header::TRANSFER_ENCODING)
@@ -401,9 +503,10 @@ mod tests {
         let auth = h[header::AUTHORIZATION].to_str().unwrap();
         let (credential, signature) = auth.split_once(",Signature=").unwrap();
         let (credential, names) = credential.split_once(",SignedHeaders=").unwrap();
-        let scope = format!("{}/us-east-1/s3/aws4_request", &stamp[..8]);
+        let scope = format!("{}/{region}/s3/aws4_request", &stamp[..8]);
         let signed: Vec<_> = names.split(';').collect();
         for name in [
+            "content-type",
             "host",
             "if-match",
             "if-none-match",
@@ -429,7 +532,7 @@ mod tests {
             hex::encode(Sha256::digest(canonical.as_bytes()))
         );
         let mut key = format!("AWS4{SK}").into_bytes();
-        for value in [&stamp[..8], "us-east-1", "s3", "aws4_request", &to_sign] {
+        for value in [&stamp[..8], region, "s3", "aws4_request", &to_sign] {
             let mut mac = Hmac::<Sha256>::new_from_slice(&key).unwrap();
             mac.update(value.as_bytes());
             key = mac.finalize().into_bytes().to_vec();
@@ -448,8 +551,9 @@ mod tests {
             let requests = requests.clone();
             let object = object.clone();
             async move {
-                if !valid_signature(&r) { return reply(403, "<Error><Code>SignatureDoesNotMatch</Code></Error>"); }
+                if !valid_signature(&r, "us-east-1") { return reply(403, "<Error><Code>SignatureDoesNotMatch</Code></Error>"); }
                 if let Some(query) = r.uri().query() {
+                    assert_eq!(r.uri().path(), "/bucket");
                     requests.lock().unwrap().push(query.to_owned());
                     assert!(query.contains("prefix=%E7%9B%AE%20%E5%BD%95%2Fsnapshots%2F"));
                     let next = query.contains("continuation-token=%2B%2F%20%26%3D");
@@ -516,7 +620,7 @@ mod tests {
         backend.delete_object(key).await.unwrap();
         assert!(backend.get_object(key).await.unwrap().is_none());
         assert!(
-            matches!(backend.get_object("bucket-error").await, Err(SyncError::NotFound(s)) if s.contains("NoSuchBucket") && s.contains("bucket missing"))
+            matches!(backend.get_object("bucket-error").await, Err(SyncError::BucketNotFound(s)) if s.contains("NoSuchBucket") && s.contains("bucket missing"))
         );
         assert!(
             matches!(backend.get_object("denied").await, Err(SyncError::AuthFailed(s)) if s.contains("AccessDenied") && s.contains("bad policy"))
@@ -536,6 +640,131 @@ mod tests {
     #[tokio::test]
     async fn s3_in_memory_http() {
         exercise(false).await;
+    }
+
+    #[tokio::test]
+    async fn create_bucket_signs_the_provider_specific_body_and_headers() {
+        use SyncProviderKind::*;
+        for (provider, region, location) in [
+            (GenericS3, "us-east-1", None),
+            (GenericS3, "auto", None),
+            (GenericS3, "eu-west-1", Some("eu-west-1")),
+            (TencentCos, "ap-shanghai", None),
+            (AliyunOss, "cn-hangzhou", None),
+            (QiniuKodo, "cn-east-1", Some("cn-east-1")),
+            (GenericS3, "eu<&>\"'", Some("eu&lt;&amp;&gt;&quot;&apos;")),
+        ] {
+            let server = Server::start(false, move |r| {
+                assert_eq!(r.method(), Method::PUT);
+                assert_eq!(r.uri().path(), if provider == GenericS3 { "/bucket" } else { "/" });
+                assert!(r.uri().query().is_none());
+                assert!(valid_signature(&r, region));
+                if let Some(location) = location {
+                    assert_eq!(r.headers()[header::CONTENT_TYPE], "application/xml");
+                    assert_eq!(
+                        r.body().as_ref(),
+                        format!(r#"<CreateBucketConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><LocationConstraint>{location}</LocationConstraint></CreateBucketConfiguration>"#).as_bytes()
+                    );
+                } else {
+                    assert!(!r.headers().contains_key(header::CONTENT_TYPE));
+                    assert!(r.body().is_empty());
+                }
+                std::future::ready(reply(201, ""))
+            }).await;
+            let cfg = SyncConfig {
+                provider,
+                region: region.into(),
+                ..config(&server.endpoint)
+            };
+            let backend =
+                build_sync_client(&cfg, &SyncBackendSecret::password(SK), server.http.clone())
+                    .unwrap();
+            backend.create_s3_bucket().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn create_bucket_classifies_service_errors_without_retrying() {
+        for (status, code) in [
+            (409, "BucketAlreadyOwnedByYou"),
+            (409, "BucketAlreadyExists"),
+            (403, "AccessDenied"),
+            (400, "InvalidLocationConstraint"),
+        ] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let received = calls.clone();
+            let server = Server::start(false, move |r| {
+                received.lock().unwrap().push(r.method().clone());
+                std::future::ready(reply(status, format!("<Error><Code>{code}</Code></Error>")))
+            })
+            .await;
+            let backend = build_sync_client(
+                &config(&server.endpoint),
+                &SyncBackendSecret::password(SK),
+                server.http.clone(),
+            )
+            .unwrap();
+            let result = backend.create_s3_bucket().await;
+            assert_eq!(*calls.lock().unwrap(), [Method::PUT]);
+            match code {
+                "BucketAlreadyOwnedByYou" => result.unwrap(),
+                "BucketAlreadyExists" => assert!(matches!(
+                    result, Err(SyncError::Storage(s)) if s.contains("名称已被其他账号占用") && s.contains(code)
+                )),
+                "AccessDenied" => assert!(matches!(
+                    result, Err(SyncError::AuthFailed(s)) if s.contains("存储桶「bucket」")
+                        && s.contains("CreateBucket 权限") && s.contains("其他账号占用") && s.contains(code)
+                )),
+                _ => assert!(matches!(result, Err(SyncError::Storage(s)) if s.contains(code))),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn create_bucket_reconciles_a_timeout_or_disconnect_with_one_list() {
+        for created in [true, false] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let received = calls.clone();
+            let server = Server::start(false, move |r| {
+                received.lock().unwrap().push(r.method().clone());
+                async move {
+                    assert_eq!(r.uri().path(), "/bucket");
+                    if r.method() == Method::PUT {
+                        if created {
+                            // The server created the bucket but never returned the PUT response.
+                            return std::future::pending().await;
+                        }
+                        let mut lost = reply(200, "");
+                        lost.extensions_mut().insert(DropResponse);
+                        return lost;
+                    }
+                    assert_eq!(r.method(), Method::GET);
+                    assert!(r.uri().query().unwrap().contains("max-keys=1"));
+                    if created {
+                        reply(
+                            200,
+                            "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>",
+                        )
+                    } else {
+                        reply(404, "<Error><Code>NoSuchBucket</Code></Error>")
+                    }
+                }
+            })
+            .await;
+            let backend = build_sync_client(
+                &config(&server.endpoint),
+                &SyncBackendSecret::password(SK),
+                server.http.clone(),
+            )
+            .unwrap();
+            let result = backend.create_s3_bucket().await;
+            if created {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(SyncError::Network(_))));
+            }
+            assert_eq!(*calls.lock().unwrap(), [Method::PUT, Method::GET]);
+        }
     }
 
     #[tokio::test]

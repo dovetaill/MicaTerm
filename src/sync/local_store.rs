@@ -10,6 +10,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::crypto::{SyncSubkeys, seal_snapshot_bundle};
+use super::engine::{cached_backend_secret, cached_backend_secret_for, save_backend_secret_for};
 use super::merge::MergeOutcome;
 use super::model::*;
 use crate::domain::{
@@ -18,9 +19,36 @@ use crate::domain::{
 };
 use crate::storage::store::{
     KEY_HOSTS, KEY_KEYCHAIN, KEY_SETTINGS, KEY_SNIPPETS, KEY_SYNC_CONFIG, KEY_SYNC_META,
-    canonicalize_legacy_starter_snippets, default_starter_snippets,
+    KEY_SYNC_PROFILES, canonicalize_legacy_starter_snippets, default_starter_snippets,
 };
 use crate::storage::{AppPaths, WorkspaceSnapshot, WorkspaceStore};
+
+/// Prepare the profiles for the next config commit. A retry can reuse the copied legacy secret.
+pub fn load_or_migrate_sync_profiles(
+    store: &WorkspaceStore,
+    credentials: &dyn CredentialStore,
+    active_config: &SyncConfig,
+) -> Result<SyncSavedProfiles> {
+    let provider = active_config.provider;
+    if let Some(mut profiles) = store.read_kv_json::<SyncSavedProfiles>(KEY_SYNC_PROFILES)? {
+        if active_config.has_configured_target() && profiles.get(provider).is_none() {
+            profiles.upsert_from_config(active_config);
+        }
+        return Ok(profiles);
+    }
+
+    let mut profiles = SyncSavedProfiles::default();
+    let legacy = cached_backend_secret(credentials)?;
+    if active_config.has_configured_target() || legacy.is_some() {
+        profiles.upsert_from_config(active_config);
+    }
+    if let Some(secret) = legacy
+        && cached_backend_secret_for(credentials, provider, false)?.is_none()
+    {
+        save_backend_secret_for(credentials, provider, &secret)?;
+    }
+    Ok(profiles)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ItemSyncStamp {
@@ -336,6 +364,7 @@ pub fn apply_merged_payload_to_local(
     before: &LocalSyncState,
     outcome: &MergeOutcome,
     config: &SyncConfig,
+    profiles: Option<&SyncSavedProfiles>,
     meta: &mut LocalSyncMeta,
     keys: &SyncSubkeys,
     confirmed_base: Option<&SyncSnapshotBundle>,
@@ -509,7 +538,7 @@ pub fn apply_merged_payload_to_local(
     };
     let mut bound_config = config.clone();
     bound_config.vault_id.clone_from(&next.vault_id);
-    let batch = [
+    let mut batch = vec![
         (KEY_HOSTS, serde_json::to_vec(&snapshot.hosts)?),
         (KEY_KEYCHAIN, serde_json::to_vec(&snapshot.keychain)?),
         (KEY_SNIPPETS, serde_json::to_vec(&snapshot.snippets)?),
@@ -517,16 +546,23 @@ pub fn apply_merged_payload_to_local(
         (KEY_SYNC_CONFIG, serde_json::to_vec(&bound_config)?),
         (KEY_SYNC_META, serde_json::to_vec(&next)?),
     ];
+    if let Some(profiles) = profiles {
+        batch.push((KEY_SYNC_PROFILES, serde_json::to_vec(profiles)?));
+    }
     // Install the confirmed envelope before publishing its commit ID in redb.
     if let Some(bytes) = base_bytes {
         atomic_write(&paths.sync_dir.join("base_snapshot.mica.enc"), &bytes)?;
     }
-    store.commit_kv_batch(&batch.each_ref().map(|(k, v)| {
-        (
-            *k,
-            (*k != KEY_SNIPPETS || snapshot.snippets_initialized).then_some(v.as_slice()),
-        )
-    }))?;
+    let ops: Vec<_> = batch
+        .iter()
+        .map(|(k, v)| {
+            (
+                *k,
+                (*k != KEY_SNIPPETS || snapshot.snippets_initialized).then_some(v.as_slice()),
+            )
+        })
+        .collect();
+    store.commit_kv_batch(&ops)?;
     *meta = next;
 
     let cleanup_err = remove_obsolete_assets(old, merged, credentials, &paths.themes_dir)
@@ -609,6 +645,77 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0.root_dir).unwrap();
         }
+    }
+
+    #[test]
+    fn profile_migration_preserves_existing_slots_and_reports_unreadable_storage() {
+        use crate::domain::{sync_backend_secret_key, sync_backend_secret_key_for};
+        use crate::sync::engine::delete_backend_secret_for;
+
+        let dir = TestDir::new();
+        let store = WorkspaceStore::open(&dir.0.db_path).unwrap();
+        let credentials = MemoryCredentialStore::default();
+        let config = SyncConfig::default();
+        let load = |active| load_or_migrate_sync_profiles(&store, &credentials, active);
+        assert!(load(&config).unwrap().by_provider.is_empty());
+
+        let legacy = SyncBackendSecret::password("legacy");
+        credentials
+            .put_raw(
+                sync_backend_secret_key(),
+                &serde_json::to_string(&legacy).unwrap(),
+            )
+            .unwrap();
+        let current = SyncBackendSecret::password("updated");
+        save_backend_secret_for(&credentials, config.provider, &current).unwrap();
+        let mut profiles = load(&config).unwrap();
+        assert_eq!(
+            profiles
+                .get(config.provider)
+                .unwrap()
+                .apply_to_config(&config),
+            config
+        );
+        assert!(
+            cached_backend_secret_for(&credentials, config.provider, true).unwrap()
+                == Some(current)
+        );
+
+        let other = SyncConfig {
+            bucket: "bucket".into(),
+            ..config.reset_for_provider(SyncProviderKind::GenericS3)
+        };
+        profiles.upsert_from_config(&other);
+        profiles.remove(config.provider);
+        store.write_kv_json(KEY_SYNC_PROFILES, &profiles).unwrap();
+        let bound = SyncConfig {
+            enabled: true,
+            ..config.clone()
+        };
+        assert_eq!(load(&bound).unwrap().by_provider.len(), 2);
+
+        delete_backend_secret_for(&credentials, config.provider, false).unwrap();
+        assert!(
+            cached_backend_secret_for(&credentials, config.provider, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            cached_backend_secret_for(&credentials, config.provider, true).unwrap() == Some(legacy)
+        );
+        let slot = sync_backend_secret_key_for(config.provider.storage_key());
+        credentials.put_raw(&slot, "invalid JSON").unwrap();
+        assert!(cached_backend_secret_for(&credentials, config.provider, true).is_err());
+        delete_backend_secret_for(&credentials, config.provider, true).unwrap();
+        assert!(
+            cached_backend_secret_for(&credentials, config.provider, true)
+                .unwrap()
+                .is_none()
+        );
+        store
+            .commit_kv_batch(&[(KEY_SYNC_PROFILES, Some(b"invalid JSON"))])
+            .unwrap();
+        assert!(load(&config).is_err());
     }
 
     fn extract(
@@ -853,6 +960,7 @@ mod tests {
             &first,
             &paired,
             &cfg,
+            None,
             &mut meta,
             &keys,
             Some(&base),
@@ -916,6 +1024,7 @@ mod tests {
             &local,
             &merged,
             &cfg,
+            None,
             &mut meta,
             &keys,
             Some(&remote),
@@ -1041,6 +1150,7 @@ mod tests {
                 &local,
                 &reset,
                 &cfg,
+                None,
                 &mut meta,
                 &keys,
                 Some(&base),
@@ -1067,6 +1177,7 @@ mod tests {
             &local,
             &reset,
             &cfg,
+            None,
             &mut meta,
             &keys,
             Some(&base),
@@ -1125,6 +1236,7 @@ mod tests {
                 &local,
                 &outcome,
                 &cfg,
+                None,
                 meta,
                 &keys,
                 Some(&head),

@@ -208,6 +208,13 @@ pub(super) enum PublishView<'a> {
 }
 
 impl SyncRemoteClient {
+    pub(super) async fn create_s3_bucket(&self) -> Result<(), SyncError> {
+        match self {
+            Self::Objects(ObjectBackend::S3(s3)) => s3.create_bucket().await,
+            _ => Err(SyncError::Storage("只有 S3 对象存储支持创建存储桶".into())),
+        }
+    }
+
     pub(super) async fn ready_view(&self) -> Result<PublishView<'_>, SyncError> {
         match self {
             Self::Objects(objects) => {
@@ -1018,6 +1025,7 @@ pub(super) async fn publish_with_kdf(
                 Err(
                     e @ (SyncError::PreconditionFailed
                     | SyncError::AuthFailed(_)
+                    | SyncError::BucketNotFound(_)
                     | SyncError::NotFound(_)),
                 ) if unpublished.is_some() => return Err(e),
                 // A lost response may follow a successful write. Keep the candidate and
@@ -1118,6 +1126,7 @@ pub(super) async fn publish_with_kdf(
     }
     .await;
     if let (Err(error), Some(path), PublishView::Objects(objects)) = (&result, unpublished, view)
+        && !matches!(error, SyncError::BucketNotFound(_))
         && let Err(cleanup) = objects.delete_object(&path).await
     {
         return Err(SyncError::Storage(format!(

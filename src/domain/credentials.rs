@@ -36,6 +36,10 @@ pub fn sync_backend_secret_key() -> &'static str {
     "sync/backend_credentials"
 }
 
+pub fn sync_backend_secret_key_for(provider_storage_key: &str) -> String {
+    format!("sync/backend_credentials/{provider_storage_key}")
+}
+
 pub fn sync_vault_key_id(vault_id: &str) -> String {
     format!("sync/vault_key/{vault_id}")
 }
